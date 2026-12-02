@@ -68,7 +68,7 @@ module Permittable
     # path came from (nil for a hand-built descriptor, which is then its own
     # route); see `summary`. `ignored` is why the entry is left out of the
     # counts — a key of IGNORE_REASONS — or nil when it is audited.
-    Entry = Struct.new(:controller, :action, :verb, :path, :rule, :missing_action, :route, :ignored, :inert,
+    Entry = Struct.new(:controller, :action, :verb, :path, :rule, :missing_action, :route, :ignored, :inert, :dynamic,
                        keyword_init: true) do
       def covered?
         !rule.nil?
@@ -122,8 +122,26 @@ module Permittable
     # as `mode` does.
     def entries(controllers:, routes:, ignore: Permittable.audit_ignore, root: app_root)
       routes = routes.to_a
-      controllers.flat_map { |controller| controller_entries(controller, routes, ignore: ignore, root: root) }
-                 .sort_by { |entry| [entry.controller, entry.path, entry.verb.to_s] }
+      (controllers.flat_map { |controller| controller_entries(controller, routes, ignore: ignore, root: root) } +
+        dynamic_entries(routes, ignore))
+        .sort_by { |entry| [entry.controller, entry.path, entry.verb.to_s] }
+    end
+
+    # The key a route with a `:controller` segment is listed under, and what
+    # Permittable.audit_ignore names to leave it out.
+    DYNAMIC_KEY = "(dynamic :controller)".freeze
+
+    DYNAMIC_NOTE = "dynamic :controller route — not audited, replace it with explicit routes".freeze
+
+    # A route with a `:controller` segment reaches whichever controller the
+    # client names, so its actions cannot be listed (see OpenAPI.rails_routes).
+    # It is a row of its own, and an uncovered one: a body verb on it fails
+    # [strict], since the audit cannot say what it reaches.
+    def dynamic_entries(routes, ignore)
+      routes.select { |route| route[:dynamic_controller] }.map do |route|
+        Entry.new(controller: DYNAMIC_KEY, action: "*", verb: route[:verb], path: route[:path], route: route[:route],
+                  ignored: configured_ignore(DYNAMIC_KEY, nil, ignore), dynamic: true)
+      end
     end
 
     # The app's own choice outranks the default: a controller that is both
@@ -535,6 +553,7 @@ module Permittable
     # unvalidated input, not just a gap in the table). A route to an action
     # the controller does not define says that instead of claiming a body.
     def status(entry)
+      return [DYNAMIC_NOTE, ("ACCEPTS A BODY" if entry.body?)].compact.join(" — ") if entry.dynamic
       return ["no contract", uncovered_note(entry)].compact.join(" — ") unless entry.covered?
 
       parts = [entry.lazy? ? lazy_label(entry) : entry.mode.to_s]

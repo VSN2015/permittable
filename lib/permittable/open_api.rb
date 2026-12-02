@@ -443,7 +443,8 @@ module Permittable
       paths = {}
       unrouted = {}
       slots = []
-      routes, shadows = collapse_shapes(routes)
+      # A dynamic :controller route (see rails_routes) names no operation.
+      routes, shadows = collapse_shapes(routes&.reject { |route| route[:dynamic_controller] })
       targets = route_targets(routes)
       # A class listed twice would find every slot its first pass claimed and
       # land under x-permittable-controllers, colliding with itself there.
@@ -1064,7 +1065,13 @@ module Permittable
           next verbs.empty? ? found : found.select { |descriptor| verbs.include?(descriptor[:verb]) }
         end
         verb = route.verb.to_s
-        next [] if requirements[:controller].nil? || requirements[:action].nil?
+        controller = requirements[:controller]
+        # A `:controller` segment (`match ":controller/:action"`) leaves a
+        # Regexp here that names no controller: the route cannot be listed
+        # per action, so it is kept as a descriptor the audit reports (see
+        # Audit.dynamic_entries) and the export leaves out.
+        dynamic = !controller.nil? && !controller.is_a?(String)
+        next [] if controller.nil? || (requirements[:action].nil? && !dynamic)
 
         # `match ..., via: :all` leaves the verb EMPTY rather than listing
         # them, and skipping it hid an action that takes POST bodies from the
@@ -1083,9 +1090,10 @@ module Permittable
         verb.split("|").flat_map do |single|
           variants.flat_map do |path, shadows|
             route_actions(route, path).map do |action, action_path|
-              descriptor = { controller: requirements[:controller], action: action,
+              descriptor = { controller: (controller unless dynamic), action: action,
                              verb: single.downcase, path: action_path, route: id, unconditional: unconditional }
               descriptor = descriptor.merge(defaults: defaults) unless defaults.empty?
+              descriptor = descriptor.merge(dynamic_controller: true) if dynamic
               shadows.empty? ? descriptor : descriptor.merge(shadows: shadows)
             end
           end
@@ -1106,6 +1114,8 @@ module Permittable
     # routes for those.
     def route_actions(route, path)
       action = route.requirements[:action]
+      return [[nil, path]] unless route.requirements[:controller].is_a?(String)
+
       unless path.include?("{action}")
         action = route.defaults[:action] if action.is_a?(Regexp) && route.respond_to?(:defaults)
         return action.nil? || action.is_a?(Regexp) ? [] : [[action, path]]

@@ -1517,6 +1517,7 @@ RSpec.describe Permittable::Audit do
       # `controller:` key names.
       stub_const("DynAccountsController", Class.new(ActionController::Base) do
         include Permittable
+
         permit_params(:update) { required :name, :string }
         def update = head(:ok)
         def destroy = head(:ok)
@@ -1600,6 +1601,54 @@ RSpec.describe Permittable::Audit do
                                           routes: Permittable::OpenAPI.rails_routes(Struct.new(:routes).new(route_set)))
       expect(doc["paths"].keys).to eq(["/accounts/update"])
       expect(doc["paths"]["/accounts/update"]).to have_key("post")
+    end
+  end
+
+  # A `:controller` segment reaches whichever controller the client names, so
+  # no row could be listed for it: the route was dropped, and a POST through
+  # it reached an action with no contract while [strict] passed.
+  describe "a route with a dynamic :controller segment" do
+    def dynamic_audit(ignore: [], &draw)
+      route_set = ActionDispatch::Routing::RouteSet.new
+      route_set.draw(&draw)
+      routes = Permittable::OpenAPI.rails_routes(Struct.new(:routes).new(route_set))
+      [routes, described_class.entries(controllers: [], routes: routes, ignore: ignore, root: nil)]
+    end
+
+    it "is a visible row that says it is not audited" do
+      _routes, found = dynamic_audit { match ":controller/:action/x", via: :post }
+      expect(found.map { |entry| [entry.verb, entry.path] }).to eq([["post", "/{controller}/{action}/x"]])
+      expect(described_class.format(found)).to include("dynamic :controller route — not audited, replace it with explicit routes")
+    end
+
+    it "counts a body verb toward the strict gap" do
+      _routes, found = dynamic_audit { match ":controller/:action/x", via: :post }
+      expect(described_class.summary(found)).to include(actions: 1, uncovered: 1, uncovered_with_body: 1)
+    end
+
+    it "lists a GET without counting it toward the strict gap" do
+      _routes, found = dynamic_audit { get ":controller/:action/x" }
+      expect(described_class.summary(found)).to include(actions: 1, uncovered: 1, uncovered_with_body: 0)
+    end
+
+    it "is left out of the counts by naming it in audit_ignore" do
+      _routes, found = dynamic_audit(ignore: [described_class::DYNAMIC_KEY]) { post ":controller/x", action: "go" }
+      expect(described_class.summary(found)).to include(actions: 0, uncovered_with_body: 0)
+      expect(described_class.format(found)).to include("Ignored by Permittable.audit_ignore")
+    end
+
+    it "stays out of the OpenAPI export" do
+      routes, = dynamic_audit { post ":controller/:action/x" }
+      expect(Permittable::OpenAPI.document(controllers: [], routes: routes)["paths"]).to eq({})
+    end
+
+    it "leaves an explicit route beside it as it was" do
+      routes, = dynamic_audit do
+        post "pings", to: "pings#create"
+        post ":controller/:action/x"
+      end
+      expect(routes.map { |r| [r[:controller], r[:action], r[:path]] })
+        .to eq([["pings", "create", "/pings"], [nil, nil, "/{controller}/{action}/x"]])
     end
   end
 end
