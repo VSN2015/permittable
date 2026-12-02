@@ -443,8 +443,8 @@ module Permittable
       paths = {}
       unrouted = {}
       slots = []
-      # A dynamic :controller route (see rails_routes) names no operation.
-      routes, shadows = collapse_shapes(routes&.reject { |route| route[:dynamic_controller] })
+      # An unaudited route (see route_target) names no operation.
+      routes, shadows = collapse_shapes(routes&.reject { |route| route[:unaudited] })
       targets = route_targets(routes)
       # A class listed twice would find every slot its first pass claimed and
       # land under x-permittable-controllers, colliding with itself there.
@@ -1065,13 +1065,8 @@ module Permittable
           next verbs.empty? ? found : found.select { |descriptor| verbs.include?(descriptor[:verb]) }
         end
         verb = route.verb.to_s
-        controller = requirements[:controller]
-        # A `:controller` segment (`match ":controller/:action"`) leaves a
-        # Regexp here that names no controller: the route cannot be listed
-        # per action, so it is kept as a descriptor the audit reports (see
-        # Audit.dynamic_entries) and the export leaves out.
-        dynamic = !controller.nil? && !controller.is_a?(String)
-        next [] if controller.nil? || (requirements[:action].nil? && !dynamic)
+        controller, route_action, unaudited = route_target(route)
+        next [] if controller.nil? && unaudited.nil?
 
         # `match ..., via: :all` leaves the verb EMPTY rather than listing
         # them, and skipping it hid an action that takes POST bodies from the
@@ -1089,15 +1084,64 @@ module Permittable
         # sees for a path and verb as the route Rails dispatches it to.
         verb.split("|").flat_map do |single|
           variants.flat_map do |path, shadows|
-            route_actions(route, path).map do |action, action_path|
-              descriptor = { controller: (controller unless dynamic), action: action,
+            route_actions(route, path, controller, route_action).map do |action, action_path|
+              descriptor = { controller: controller, action: action,
                              verb: single.downcase, path: action_path, route: id, unconditional: unconditional }
               descriptor = descriptor.merge(defaults: defaults) unless defaults.empty?
-              descriptor = descriptor.merge(dynamic_controller: true) if dynamic
+              descriptor = descriptor.merge(unaudited: unaudited) if unaudited
               shadows.empty? ? descriptor : descriptor.merge(shadows: shadows)
             end
           end
         end
+      end
+    end
+
+    # [controller key, action, unaudited] for a route, or nil when it is no
+    # controller route (a Rack app such as Sidekiq::Web, or a lambda of the
+    # app's own: skipped, as documented). `unaudited` is why a route that
+    # does reach a controller cannot be listed per action, so the audit
+    # reports it as a row of its own (Audit.unaudited_entries) and the
+    # export leaves it out:
+    # - :controller, for a `:controller` segment (`match ":controller/:action"`),
+    #   whose requirement is a Regexp that names no controller;
+    # - :endpoint, for a `Metal.action` lambda whose controller and action
+    #   cannot be read back (see action_endpoint).
+    def route_target(route)
+      requirements = route.requirements
+      controller = requirements[:controller]
+      return [nil, nil, :controller] unless controller.nil? || controller.is_a?(String)
+      return (requirements[:action].nil? ? nil : [controller, requirements[:action], nil]) if controller
+
+      action_endpoint(route)
+    end
+
+    # What `post "hook", to: HooksController.action(:receive)` (or a `mount`
+    # of it) reaches. Rails gives such a route no :controller or :action
+    # requirement; its endpoint is the lambda Metal.action builds (possibly
+    # inside the controller's own middleware, hence the walk down `@app`),
+    # which closes over the controller class (its receiver) and the action's
+    # `name`. The lambda is told apart from any other Proc by where it was
+    # defined, so a lambda of the app's own stays skipped. The same on Rails
+    # 6.1 and 8.1. A lambda from Metal that cannot be read back is
+    # [nil, nil, :endpoint]; nil is any other endpoint.
+    def action_endpoint(route)
+      node = route.app if route.respond_to?(:app)
+      8.times do
+        break if node.nil? || node.is_a?(Proc)
+
+        inner = node.respond_to?(:app) ? node.app : nil
+        inner = node.instance_variable_get(:@app) if inner.nil? || inner.equal?(node)
+        node = inner
+      end
+      return unless node.is_a?(Proc) && node.source_location&.first.to_s.end_with?("action_controller/metal.rb")
+
+      begin
+        owner = node.binding.receiver
+        key = owner.controller_path if owner.is_a?(Class) && owner.respond_to?(:controller_path)
+        name = node.binding.local_variable_get(:name)
+        key.is_a?(String) && !key.empty? && name.respond_to?(:to_sym) ? [key, name.to_s, nil] : [nil, nil, :endpoint]
+      rescue StandardError
+        [nil, nil, :endpoint]
       end
     end
 
@@ -1112,9 +1156,10 @@ module Permittable
     # `action_methods` is the list, so an action reached only through
     # `action_missing` or an implicit template is not expanded; use explicit
     # routes for those.
-    def route_actions(route, path)
-      action = route.requirements[:action]
-      return [[nil, path]] unless route.requirements[:controller].is_a?(String)
+    def route_actions(route, path, controller, action)
+      # No controller (an unaudited route), or an endpoint route, whose
+      # lambda takes no `:action` from the path.
+      return [[action, path]] if controller.nil? || !route.requirements[:controller].is_a?(String)
 
       unless path.include?("{action}")
         action = route.defaults[:action] if action.is_a?(Regexp) && route.respond_to?(:defaults)
@@ -1123,7 +1168,7 @@ module Permittable
 
       # The concern's own public methods (permitted_params, ...) are hooks,
       # not actions the app wrote, so they are left out of the expansion.
-      listed = routed_controller(route.requirements[:controller])&.action_methods.to_a -
+      listed = routed_controller(controller)&.action_methods.to_a -
                Permittable.public_instance_methods.map(&:to_s)
       allowed = route.path.requirements[:action] if route.path.respond_to?(:requirements)
       listed.select { |name| allowed.nil? || name.match?(/\A(?:#{allowed})\z/) }

@@ -1632,7 +1632,7 @@ RSpec.describe Permittable::Audit do
     end
 
     it "is left out of the counts by naming it in audit_ignore" do
-      _routes, found = dynamic_audit(ignore: [described_class::DYNAMIC_KEY]) { post ":controller/x", action: "go" }
+      _routes, found = dynamic_audit(ignore: [described_class::UNAUDITED_KEYS[:controller]]) { post ":controller/x", action: "go" }
       expect(described_class.summary(found)).to include(actions: 0, uncovered_with_body: 0)
       expect(described_class.format(found)).to include("Ignored by Permittable.audit_ignore")
     end
@@ -1649,6 +1649,92 @@ RSpec.describe Permittable::Audit do
       end
       expect(routes.map { |r| [r[:controller], r[:action], r[:path]] })
         .to eq([["pings", "create", "/pings"], [nil, nil, "/{controller}/{action}/x"]])
+    end
+  end
+
+  # `to: Controller.action(:name)` and `mount Controller.action(:name)` carry
+  # no :controller or :action requirement, so the route was dropped: no row,
+  # [strict] passed over an uncovered POST, and a contract declared for the
+  # action was listed as stale although the route enforces it.
+  describe "a route to a controller action lambda" do
+    before do
+      stub_const("EpHooksController", Class.new(ActionController::Base) do
+        def receive = head(:ok)
+      end)
+      stub_const("EpGuardedController", Class.new(ActionController::Base) do
+        include Permittable
+
+        permit_params(:receive, enforce: true) { required :name, :string }
+        def receive = head(:ok)
+      end)
+      stub_const("EpWrappedController", Class.new(ActionController::Base) do
+        use Rack::Runtime
+        def receive = head(:ok)
+      end)
+    end
+
+    let(:controllers) { [EpHooksController, EpGuardedController, EpWrappedController] }
+
+    def descriptors(&draw)
+      route_set = ActionDispatch::Routing::RouteSet.new
+      route_set.draw(&draw)
+      Permittable::OpenAPI.rails_routes(Struct.new(:routes).new(route_set))
+    end
+
+    def audited(routes)
+      described_class.entries(controllers: controllers, routes: routes, root: nil)
+    end
+
+    it "is audited as the controller action it dispatches to" do
+      routes = descriptors { post "hook", to: EpHooksController.action(:receive) }
+      expect(routes.map { |r| r.slice(:controller, :action, :verb, :path) })
+        .to eq([{ controller: "ep_hooks", action: "receive", verb: "post", path: "/hook" }])
+      expect(described_class.summary(audited(routes))).to include(actions: 1, uncovered_with_body: 1)
+    end
+
+    it "is audited when mounted, once per verb" do
+      routes = descriptors { mount EpHooksController.action(:receive) => "/mhook" }
+      expect(audited(routes).map { |e| [e.verb, e.path] })
+        .to contain_exactly(%w[get /mhook], %w[post /mhook], %w[put /mhook], %w[patch /mhook], %w[delete /mhook])
+    end
+
+    it "is found through the controller's own middleware" do
+      routes = descriptors { post "wrapped", to: EpWrappedController.action(:receive) }
+      expect(routes.map { |r| [r[:controller], r[:action]] }).to eq([%w[ep_wrapped receive]])
+    end
+
+    it "reports a contract on its action as covered, not stale" do
+      routes = descriptors { post "guarded", to: EpGuardedController.action(:receive) }
+      found = audited(routes)
+      expect(found.map(&:covered?)).to eq([true])
+      expect(described_class.stale(controllers: controllers, routes: routes)).to eq({})
+    end
+
+    it "reports the contract on its action as stale only when no route reaches it" do
+      expect(described_class.stale(controllers: controllers, routes: [])).to eq("ep_guarded" => ["receive"])
+    end
+
+    it "is exported like an explicit route" do
+      routes = descriptors { post "guarded", to: EpGuardedController.action(:receive) }
+      doc = Permittable::OpenAPI.document(controllers: [EpGuardedController], routes: routes)
+      expect(doc["paths"]["/guarded"]).to have_key("post")
+    end
+
+    it "leaves a lambda of the app's own, and any other Rack app, out" do
+      routes = descriptors do
+        post "plain", to: ->(_env) { [200, {}, []] }
+        mount ->(_env) { [200, {}, []] } => "/rack", as: :rack
+      end
+      expect(routes).to eq([])
+    end
+
+    it "lists a controller lambda it cannot read back as an unaudited row" do
+      anonymous = Class.new(ActionController::Base) { def receive = head(:ok) }
+      routes = descriptors { post "anon", to: anonymous.action(:receive) }
+      found = audited(routes)
+      expect(found.map { |e| [e.controller, e.path, e.unaudited] }).to eq([["(endpoint)", "/anon", :endpoint]])
+      expect(described_class.format(found)).to include("endpoint route — not audited")
+      expect(described_class.summary(found)).to include(uncovered_with_body: 1)
     end
   end
 end
