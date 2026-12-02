@@ -1555,6 +1555,19 @@ RSpec.describe Permittable::Audit do
       expect(described_class.summary(found.values)).to include(actions: 2, lazy: 1, uncovered_with_body: 1)
     end
 
+    # `?` is not valid in an OpenAPI path template, and action_missing is a
+    # handler, not an action a client can name.
+    it "percent-encodes an action name in its path and leaves out action_missing" do
+      stub_const("DynOddController", Class.new(ActionController::Base) do
+        def admin? = head(:ok)
+        def action_missing(_name) = head(:ok)
+      end)
+      route_set = ActionDispatch::Routing::RouteSet.new
+      route_set.draw { post "odd/:action", controller: "dyn_odd" }
+      routes = Permittable::OpenAPI.rails_routes(Struct.new(:routes).new(route_set))
+      expect(routes.map { |r| [r[:action], r[:path]] }).to eq([["admin?", "/odd/admin%3F"]])
+    end
+
     it "does not count the gem's own public methods as actions" do
       found = audit { post "accounts/:action", controller: "dyn_accounts" }
       expect(found.map(&:action)).not_to include("permitted_params", "render_invalid_parameters")
@@ -1701,6 +1714,27 @@ RSpec.describe Permittable::Audit do
     it "is found through the controller's own middleware" do
       routes = descriptors { post "wrapped", to: EpWrappedController.action(:receive) }
       expect(routes.map { |r| [r[:controller], r[:action]] }).to eq([%w[ep_wrapped receive]])
+    end
+
+    it "is found through a middleware that keeps its inner app under another name" do
+      stub_const("InnerMw", Class.new do
+        def initialize(app) = @inner = app
+        def call(env) = @inner.call(env)
+      end)
+      stub_const("EpInnerController", Class.new(ActionController::Base) do
+        use InnerMw
+        def receive = head(:ok)
+      end)
+      routes = descriptors { post "h", to: EpInnerController.action(:receive) }
+      expect(routes.map { |r| [r[:controller], r[:action]] }).to eq([%w[ep_inner receive]])
+    end
+
+    it "skips a Rack app whose `app` method takes an argument or raises, as it always did" do
+      weird = Class.new do
+        def app(_arg) = raise("boom")
+        def call(_env) = [200, {}, []]
+      end.new
+      expect(descriptors { post "w", to: weird }).to eq([])
     end
 
     it "reports a contract on its action as covered, not stale" do

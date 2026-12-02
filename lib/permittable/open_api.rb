@@ -1,3 +1,4 @@
+require "erb"
 require "permittable/version"
 require "permittable/json_schema"
 
@@ -1121,31 +1122,47 @@ module Permittable
     # What `post "hook", to: HooksController.action(:receive)` (or a `mount`
     # of it) reaches. Rails gives such a route no :controller or :action
     # requirement; its endpoint is the lambda Metal.action builds (possibly
-    # inside the controller's own middleware, hence the walk down `@app`),
-    # which closes over the controller class (its receiver) and the action's
-    # `name`. The lambda is told apart from any other Proc by where it was
-    # defined, so a lambda of the app's own stays skipped. The same on Rails
-    # 6.1 and 8.1. A lambda from Metal that cannot be read back is
-    # [nil, nil, :endpoint]; nil is any other endpoint.
+    # inside the controller's own middleware), which closes over the
+    # controller class (its receiver) and the action's `name`. The lambda is
+    # told apart from any other Proc by where it was defined, so a lambda of
+    # the app's own stays skipped. The same on Rails 6.1 and 8.1. A lambda
+    # from Metal that cannot be read back is [nil, nil, :endpoint]; nil is
+    # any other endpoint.
     def action_endpoint(route)
-      node = route.app if route.respond_to?(:app)
-      8.times do
-        break if node.nil? || node.is_a?(Proc)
-
-        inner = node.respond_to?(:app) ? node.app : nil
-        inner = node.instance_variable_get(:@app) if inner.nil? || inner.equal?(node)
-        node = inner
-      end
-      return unless node.is_a?(Proc) && node.source_location&.first.to_s.end_with?("action_controller/metal.rb")
+      lambda = metal_lambda(route.app) if route.respond_to?(:app)
+      return unless lambda
 
       begin
-        owner = node.binding.receiver
+        owner = lambda.binding.receiver
         key = owner.controller_path if owner.is_a?(Class) && owner.respond_to?(:controller_path)
-        name = node.binding.local_variable_get(:name)
+        name = lambda.binding.local_variable_get(:name)
         key.is_a?(String) && !key.empty? && name.respond_to?(:to_sym) ? [key, name.to_s, nil] : [nil, nil, :endpoint]
       rescue StandardError
         [nil, nil, :endpoint]
       end
+    end
+
+    # The Proc Metal.action built, found among the instance variables of an
+    # endpoint and of what it holds: Rails's Constraints wrapper holds it as
+    # `@app`, and a controller middleware holds it under any name it likes.
+    # Only instance variables are read, never a method of the endpoint, and
+    # the search is bounded, so an unrelated Rack app costs a few reads and
+    # is never called. Anything that goes wrong is no such Proc.
+    def metal_lambda(endpoint)
+      seen = {}.compare_by_identity
+      queue = [endpoint]
+      64.times do
+        node = queue.shift or return nil
+        next if node.is_a?(Module) || seen[node]
+
+        seen[node] = true
+        return node if node.is_a?(Proc) && node.source_location&.first.to_s.end_with?("action_controller/metal.rb")
+
+        queue.concat(node.instance_variables.map { |name| node.instance_variable_get(name) }) unless node.is_a?(Proc)
+      end
+      nil
+    rescue StandardError
+      nil
     end
 
     # [[action, path], ...] that one variant of a route reaches. Usually the
@@ -1170,12 +1187,14 @@ module Permittable
       end
 
       # The concern's own public methods (permitted_params, ...) are hooks,
-      # not actions the app wrote, so they are left out of the expansion.
+      # not actions the app wrote, and action_missing is a handler rather
+      # than an action a client can name, so both are left out. A name goes
+      # into the path percent-encoded (`admin?` is not valid in a template).
       listed = routed_controller(controller)&.action_methods.to_a -
-               Permittable.public_instance_methods.map(&:to_s)
+               Permittable.public_instance_methods.map(&:to_s) - ["action_missing"]
       allowed = route.path.requirements[:action] if route.path.respond_to?(:requirements)
       listed.select { |name| allowed.nil? || name.match?(/\A(?:#{allowed})\z/) }
-            .map { |name| [name, path.sub("{action}", name)] }
+            .map { |name| [name, path.sub("{action}") { ERB::Util.url_encode(name) }] }
     end
 
     # The controller class a route's `controller:` key names, or nil.
