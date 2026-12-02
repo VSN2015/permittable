@@ -235,8 +235,12 @@ module Permittable
     # autoloader's `Rails.application.eager_load!` covers the app's own
     # eager_load_paths only (Rails 6.1), so an in-app or mounted engine's
     # controllers stayed unloaded and the tasks skipped them; the namespaces
-    # hold the app and every engine. Zeitwerk loads them all either way.
+    # hold the app and every engine. Zeitwerk's `eager_load!` already loads
+    # every autoloader (autoload-only paths too), so it stays the first call.
     def eager_load_app!
+      ::Rails.application.eager_load!
+      return if !::Rails.respond_to?(:autoloaders) || ::Rails.autoloaders.zeitwerk_enabled?
+
       ::Rails.application.config.eager_load_namespaces.each(&:eager_load!)
     end
 
