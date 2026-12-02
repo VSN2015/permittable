@@ -3,9 +3,9 @@
 ## Unreleased
 
 ### Fixed
-- **`permittable:audit` lists the actions a dynamic `:action` route reaches.** `post "accounts/:action"` was audited as `index` alone, so `POST /accounts/update` ran with no contract and `[strict]` passed. Each action of the controller is now its own row (`/accounts/update`), and the OpenAPI export uses those paths. (#PR)
-- **A dynamic `:controller` route is a visible row that fails `[strict]` on a body verb.** `match ":controller/:action/x", via: :post` had no row at all. Apps with such a legacy route will now fail `[strict]`: replace it with explicit routes, or name `"(dynamic :controller)"` in `Permittable.audit_ignore`. (#PR)
-- **A route to `Controller.action(:name)` is audited as that action.** `post "hook", to: HooksController.action(:receive)` and `mount` of it had no row, and a contract on `receive` was reported stale while the route enforced it. (#PR)
+- **`permittable:audit` lists the actions a dynamic `:action` route reaches.** `post "accounts/:action"` was audited as `index` alone, so `POST /accounts/update` ran with no contract and `[strict]` passed. Each action of the controller is now its own row (`/accounts/update`), and the OpenAPI export uses those paths. (#202)
+- **A dynamic `:controller` route is a visible row that fails `[strict]` on a body verb.** `match ":controller/:action/x", via: :post` had no row at all. Apps with such a legacy route will now fail `[strict]`: replace it with explicit routes, or name `"(dynamic :controller)"` in `Permittable.audit_ignore`. (#202)
+- **A route to `Controller.action(:name)` is audited as that action.** `post "hook", to: HooksController.action(:receive)` and `mount` of it had no row, and a contract on `receive` was reported stale while the route enforced it. (#202)
 
 ## 0.17.0 (2026-11-22)
 <!-- title: rootless contracts refuse router keys, stricter strings and integer enums, and GET contracts exported as query parameters -->
