@@ -1109,7 +1109,10 @@ module Permittable
     def route_target(route)
       requirements = route.requirements
       controller = requirements[:controller]
-      return [nil, nil, :controller] unless controller.nil? || controller.is_a?(String)
+      # Rails 6.1 drops the glob default from `requirements`, leaving nil, so
+      # the segment itself is asked too.
+      segment = route.path.respond_to?(:names) && route.path.names.include?("controller")
+      return [nil, nil, :controller] if segment || !(controller.nil? || controller.is_a?(String))
       return (requirements[:action].nil? ? nil : [controller, requirements[:action], nil]) if controller
 
       action_endpoint(route)

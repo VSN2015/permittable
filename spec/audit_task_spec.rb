@@ -433,3 +433,118 @@ RSpec.describe "permittable:audit and permittable:openapi with a mounted engine"
     end
   end
 end
+
+# Routes the audit used to drop or misread: a dynamic :action segment (audited
+# as `index` alone), a dynamic :controller segment (no row), and a controller
+# action lambda (no row, its contract called stale). Each answers requests
+# with no contract in front of them, so `[strict]` must fail.
+RSpec.describe "permittable:audit[strict] with dynamic and endpoint routes", :integration do
+  before(:all) do
+    require "rails"
+  rescue LoadError
+    skip "railties is not available in this bundle"
+  end
+
+  DYNAMIC_ROUTES_FILES = {
+    "config/routes.rb" => <<~RUBY,
+      Rails.application.routes.draw do
+        post "accounts/:action", controller: "accounts"
+        match ":controller/:action/x", via: :post
+        post "hook", to: HooksController.action(:receive)
+        post "guarded", to: GuardedController.action(:receive)
+      end
+    RUBY
+    "app/controllers/accounts_controller.rb" => <<~RUBY,
+      class AccountsController < ActionController::Base
+        def update = head(:ok)
+      end
+    RUBY
+    "app/controllers/hooks_controller.rb" => <<~RUBY,
+      class HooksController < ActionController::Base
+        def receive = head(:ok)
+      end
+    RUBY
+    "app/controllers/guarded_controller.rb" => <<~RUBY
+      class GuardedController < ActionController::Base
+        include Permittable
+
+        permit_params(:receive, enforce: true) { required :name, :string }
+        def receive = head(:ok)
+      end
+    RUBY
+  }.freeze
+
+  DYNAMIC_ROUTES_SCRIPT = <<~RUBY.freeze
+    require "logger"
+    require "json"
+    require "stringio"
+    require "rails"
+    require "action_controller/railtie"
+    require "permittable"
+
+    class ProbeApp < Rails::Application
+      config.root = ENV.fetch("PERMITTABLE_PROBE_ROOT")
+      config.eager_load = false
+      config.logger = Logger.new(IO::NULL)
+      config.secret_key_base = "x" * 64
+    end
+
+    ProbeApp.initialize!
+    Rails.application.load_tasks
+
+    def run_task(name, *args)
+      out, err = StringIO.new, StringIO.new
+      $stdout, $stderr = out, err
+      aborted = false
+      begin
+        Rake::Task[name].reenable
+        Rake::Task[name].invoke(*args)
+      rescue SystemExit => e
+        aborted = !e.success?
+        err.puts(e.message)
+      ensure
+        $stdout, $stderr = STDOUT, STDERR
+      end
+      { "out" => out.string, "err" => err.string, "aborted" => aborted }
+    end
+
+    print JSON.generate("audit" => run_task("permittable:audit", "strict"))
+  RUBY
+
+  def self.results
+    @results ||= Dir.mktmpdir do |dir|
+      root = File.join(dir, "app")
+      DYNAMIC_ROUTES_FILES.each do |relative, source|
+        FileUtils.mkdir_p(File.dirname(File.join(root, relative)))
+        File.write(File.join(root, relative), source)
+      end
+      lib = File.expand_path("../lib", __dir__)
+      env = { "PERMITTABLE_PROBE_ROOT" => root, "RAILS_ENV" => "test" }
+      out, err, status = Open3.capture3(env, RbConfig.ruby, "-I", lib, "-e", DYNAMIC_ROUTES_SCRIPT)
+      raise "Rails boot failed:\n#{err}" unless status.success?
+
+      JSON.parse(out)
+    end
+  end
+
+  let(:audit) { self.class.results["audit"] }
+
+  it "fails [strict] on the action a dynamic :action segment reaches" do
+    expect(audit["aborted"]).to be(true), audit["out"]
+    expect(audit["out"]).to match(%r{POST\s+/accounts/update\s+update\s+no contract — ACCEPTS A BODY})
+  end
+
+  it "lists a dynamic :controller route as not audited and counts it" do
+    expect(audit["out"]).to match(%r{POST\s+/\{controller\}/\{action\}/x\s+\*\s+dynamic :controller route — not audited.*ACCEPTS A BODY})
+  end
+
+  it "audits a controller action lambda and does not call its contract stale" do
+    expect(audit["out"]).to match(%r{POST\s+/hook\s+receive\s+no contract — ACCEPTS A BODY})
+    expect(audit["out"]).to match(%r{POST\s+/guarded\s+receive\s+enforce})
+    expect(audit["out"]).not_to include("no route reaches")
+  end
+
+  it "counts every one of them toward the gate" do
+    expect(audit["err"]).to include("3 routed actions accept a request body with no contract covering it")
+  end
+end
