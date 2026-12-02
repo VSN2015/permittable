@@ -108,16 +108,30 @@ module Permittable
     # same root — the root spelled `:user`, `"user"` or `'user'` (ROOT; groups
     # 1-3, 4-6 and 7-9 for the three lookups. A String root's content is
     # masked, so it is read back by offset like any argument). Each lookup
-    # closes its own way: only `fetch` takes a default. Any of the dots may be
-    # `&.`, `params&.require(:user)&.permit(...)` included. The args capture
-    # (group 10) tolerates brackets and newlines but not parentheses. Without parentheses (`permit :name,
+    # closes its own way: only `fetch` takes a default, an argument or a
+    # block. Any of the dots may be `&.`, `params&.require(:user)&.permit(...)`
+    # included. The args capture (group 10) tolerates brackets and newlines
+    # but not parentheses. Without parentheses (`permit :name,
     # :email`, common in older controllers) it is empty and the arguments run
     # to the end of the statement: see call_args. `permit!` (group 11) has no
     # arguments to read, and an opening parenthesis (group 12) means a method
     # call in the arguments: see permit_call.
     ROOT = /\s*(?::(\w+)|"([^"\n]*)"|'([^'\n]*)')\s*/
-    PERMIT_CALL = /#{PARAMS}\s*(?:&?\.\s*require\(#{ROOT}\)|\[#{ROOT}\]|&?\.\s*fetch\(#{ROOT}(?:,[^()]*)?\))?\s*&?\.\s*
+    PERMIT_CALL = /#{PARAMS}\s*(?:&?\.\s*require\(#{ROOT}\)|\[#{ROOT}\]|&?\.\s*fetch\(#{ROOT}(?:,[^()]*)?\)
+                   (?:\s*\{(?:[^{}]|\{[^{}]*\})*\})?)?\s*&?\.\s*
                    permit(?:\(([^()]*)\)|[ \t]+(?=[^\s(])|(!)|(\())/mx
+
+    # A permit call reached through anything PERMIT_CALL does not read — a
+    # nested `[:user][:profile]`, `dig`, `except(...)`, a `fetch` default that
+    # is a method call: some chain of `[...]`, `.method(...)` and `{...}`
+    # links (group 1) between `params` and a permit. scan keeps the ones
+    # PERMIT_CALL did not already match as unread calls. The chain is
+    # bracketed and parenthesised one level deep, and at most eight links long,
+    # which is as far as it is guessed: an unbounded chain made a file of
+    # nothing but `params.` quadratic.
+    UNREAD_CHAIN = /#{PARAMS}((?:(?>[ \t]*(?:\[[^\[\]]*\]|\{(?:[^{}]|\{[^{}]*\})*\})|
+                     \s*&?\.\s*\w+[!?]?(?:\((?:[^()]|\([^()]*\))*\))?)){1,8})
+                     \s*&?\.\s*permit(?:[(!]|[ \t]+(?=[^\s(]))/mx
 
     # A trailing `if`/`unless`/`rescue` modifier on a paren-less call, which
     # is not one of its arguments.
@@ -334,7 +348,12 @@ module Permittable
       raw = source.to_s
       source = executable_source(raw)
       masked = masked_source(raw)
-      permits = matches(masked, PERMIT_CALL).filter_map { |match| permit_call(source, masked, match) }
+      found = matches(masked, PERMIT_CALL)
+      permits = found.filter_map { |match| permit_call(source, masked, match) }
+      read = found.to_h { |match| [match.begin(0), true] }
+      permits += matches(masked, UNREAD_CHAIN).reject { |match| read[match.begin(0)] }.map do |match|
+        unread_call(source, match, group(source, match, 1)[/\A\s*&?\.\s*dig\(\s*:(\w+)\s*\)\z/, 1])
+      end
       expects = matches(masked, EXPECT_CALL).filter_map do |match|
         args, finish = match.begin(2) ? [nil, :unreadable] : call_args(source, masked, match, 1)
         next unread_call(source, match, source[match.end(0)..][/\A\s*(\w+):/, 1]) if finish == :unreadable
@@ -865,11 +884,11 @@ module Permittable
       Call.new(match.begin(0), root&.match?(/\A\w+\z/) ? root.to_sym : nil, [], [], nil, nil, line)
     end
 
-    # Whether a root lookup is a `fetch` with a default: one the legacy call
-    # answered for a request without the root.
+    # Whether a root lookup is a `fetch` with a default (an argument or a
+    # block): one the legacy call answered for a request without the root.
     def fetch_default?(masked, match)
       index = [7, 8, 9].find { |group| match.begin(group) }
-      index && masked[match.end(index)...match.end(0)].match?(/\A\s*,/)
+      index && masked[match.end(index)...match.end(0)].match?(/\A\s*(?:,|\)\s*\{)/)
     end
 
     # A call's argument text and where the call ends, or nil when there is

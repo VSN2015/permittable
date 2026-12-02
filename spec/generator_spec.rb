@@ -196,6 +196,27 @@ RSpec.describe Permittable::Generator do
       end
     end
 
+    {
+      "a nested [] lookup" => ["params[:user][:profile].permit(:bio)", nil],
+      "dig" => ["params.dig(:user).permit(:name)", :user],
+      "dig of two keys" => ["params.dig(:user, :profile).permit(:name)", nil],
+      "a method on params" => ["params.except(:id).permit(:name)", nil],
+      "a chain over several lines" => ["params\n  .dig(:user)\n  .permit(:name)", :user],
+      "a fetch with a method call in its default" => ["params.fetch(:user, default(1)).permit(:name)", nil],
+      "a paren-less permit after a chain" => ["params.dig(:user).permit :name", :user]
+    }.each do |label, (source, root)|
+      it "keeps #{label} as a TODO, with no field, and counts its root only when it is one plain key" do
+        scan = described_class.scan(source)
+        expect([scan.root, scan.scalars, scan.calls, scan.unread.size]).to eq([root, [], 0, 1])
+        expect(scan.unread.first).to start_with("params")
+      end
+    end
+
+    it "does not count a call twice, or call a permit with no arguments unread" do
+      expect(described_class.scan("params.require(:user).permit(:name)").unread).to eq([])
+      expect(described_class.scan("params.require(:user).permit\nparams.dig(:a).permitted?").unread).to eq([])
+    end
+
     it "shortens a long call to its first line, and keeps it beside the readable ones" do
       scan = described_class.scan("params.permit(:q)\nparams.require(:user).permit(*#{'x' * 200}(1))")
       expect(scan.scalars).to eq(%i[q])
@@ -250,8 +271,15 @@ RSpec.describe Permittable::Generator do
       expect(described_class.scan("params[:user).permit(:name)").calls).to eq(0)
     end
 
+    it "reads a fetch with a block default like one with a default argument" do
+      scan = described_class.scan("params.fetch(:user) { {} }.permit(:name)")
+      expect([scan.calls, scan.root, scan.scalars, scan.default_roots, scan.unread]).to eq([1, :user, %i[name], [:user], []])
+      expect(described_class.scan("params.fetch(:user) { |k| { k => 1 } }.permit(:name)").default_roots).to eq([:user])
+    end
+
     it "scans many unclosed lookups and unreadable calls in near-linear time" do
-      ["params[:a, b] ", "params.permit :a, f(x) ", "params.permit(x(", "params.permit(x(1)) "].each do |piece|
+      ["params[:a, b] ", "params.permit :a, f(x) ", "params.permit(x(", "params.permit(x(1)) ", "params.params.",
+       "params.dig(x"].each do |piece|
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         described_class.scan(piece * 3500)
         expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 3
