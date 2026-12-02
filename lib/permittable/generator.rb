@@ -193,8 +193,10 @@ module Permittable
     # the source. `route_params` are never body fields, whichever root wins:
     # the arguments an expect call spells beside its envelope, and the key of
     # a single-key route-param lookup (ROUTE_PARAM_KEY). `spelling` is how an
-    # envelope's TODO quotes it if it loses.
-    Call = Struct.new(:position, :root, :fields, :route_params, :spelling, :default_root)
+    # envelope's TODO quotes it if it loses. `unread` is the first line of a
+    # call whose arguments could not be read: it has no fields, only a root to
+    # count toward the choice of envelope (choose_root) and a TODO to quote.
+    Call = Struct.new(:position, :root, :fields, :route_params, :spelling, :default_root, :unread)
     private_constant :Call
 
     # Comment tokens. Ripper (stdlib) is used rather than a regexp because `#`
@@ -331,15 +333,15 @@ module Permittable
       raw = source.to_s
       source = executable_source(raw)
       masked = masked_source(raw)
-      unread, permits = matches(masked, PERMIT_CALL).filter_map { |match| permit_call(source, masked, match) }
-                                                    .partition { |call| call.is_a?(String) }
-      result.unread = unread.uniq
+      permits = matches(masked, PERMIT_CALL).filter_map { |match| permit_call(source, masked, match) }
       expects = matches(masked, EXPECT_CALL).filter_map do |match|
         args, = call_args(source, masked, match, 1)
         expect_calls(match.begin(0), split_args(args)) if args
       end
-      result.calls = permits.size + expects.size
       calls = (permits + expects).flatten.sort_by.with_index { |call, index| [call.position, index] }
+      unread = calls.select(&:unread)
+      result.unread = unread.map(&:unread).uniq
+      result.calls = permits.size + expects.size - unread.size
       result.root = choose_root(calls, model&.name && default_root(model), exclude)
       calls.each { |call| merge_call(result, call) }
       resolve_conflicts(result)
@@ -831,18 +833,19 @@ module Permittable
     # `source` by position instead of off `match` directly.
     # nil when there is nothing to read (a String root that is not a plain key,
     # or `permit` with no arguments). A call whose arguments cannot be read — a
-    # method call among them, or a lookup wrapped in another call — is the
-    # String of its first line instead, which scan keeps as a TODO: no field is
-    # read out of it, since where it ends is a guess. `permit!` names no keys,
+    # method call among them, or a lookup wrapped in another call — is an
+    # unread Call instead (see unread_call), which scan keeps as a TODO: no
+    # field is read out of it, since where it ends is a guess, but its root
+    # counts toward choose_root. `permit!` names no keys,
     # and is the one argument kept as unparsed.
     def permit_call(source, masked, match)
-      return unread_spelling(source, match) if match.begin(12)
+      root = (1..9).filter_map { |index| group(source, match, index) }.first
+      return unread_call(source, match, root) if match.begin(12)
 
       args, finish = match.begin(11) ? ["permit!", match.end(0)] : call_args(source, masked, match, 10)
-      return unread_spelling(source, match) if finish == :unreadable
+      return unread_call(source, match, root) if finish == :unreadable
       return nil unless args
 
-      root = (1..9).filter_map { |index| group(source, match, index) }.first
       return Call.new(match.begin(0), nil, split_args(args), []) unless root
       return nil unless root.match?(/\A\w+\z/)
 
@@ -850,11 +853,13 @@ module Permittable
       Call.new(match.begin(0), root.to_sym, split_args(args), [], spelling, fetch_default?(masked, match))
     end
 
-    # The first line of the call, shortened.
-    def unread_spelling(source, match)
+    # A call it cannot read: no fields, its root (a plain key, else rootless)
+    # and its first line, shortened.
+    def unread_call(source, match, root)
       head = source[match.begin(0), UNREAD_SPELLING_LIMIT + 1]
       line = head.lines.first.to_s.strip.gsub(/\s+/, " ")
-      head.length > UNREAD_SPELLING_LIMIT && !head.include?("\n") ? "#{line[0, UNREAD_SPELLING_LIMIT]}..." : line
+      line = "#{line[0, UNREAD_SPELLING_LIMIT]}..." if head.length > UNREAD_SPELLING_LIMIT && !head.include?("\n")
+      Call.new(match.begin(0), root&.match?(/\A\w+\z/) ? root.to_sym : nil, [], [], nil, nil, line)
     end
 
     # Whether a root lookup is a `fetch` with a default: one the legacy call
@@ -969,6 +974,8 @@ module Permittable
     # under its own root, or as rootless keys, so the TODO says where they
     # belong rather than that they could not be read.
     def merge_call(result, call)
+      return if call.unread
+
       if call.root == result.root
         result.default_roots |= [call.root] if call.default_root
         call.fields.each { |arg| classify_arg(result, arg) }

@@ -159,7 +159,7 @@ RSpec.describe Permittable::Generator do
 
     it "reads no field out of a paren-less call whose arguments hold a method call, and keeps it as a TODO" do
       scan = described_class.scan("params.require(:user).permit :name, *policy(record).extra")
-      expect([scan.calls, scan.root, scan.scalars, scan.unparsed]).to eq([0, nil, [], []])
+      expect([scan.calls, scan.root, scan.scalars, scan.unparsed]).to eq([0, :user, [], []])
       expect(scan.unread).to eq(["params.require(:user).permit :name, *policy(record).extra"])
       expect(scan).to be_found
     end
@@ -1998,6 +1998,22 @@ RSpec.describe Permittable::Generator do
       expect(draft).to include("root: :gen_post, model: GenPost")
       expect(draft).to include("# TODO: belongs to another envelope (search): params.require(:search).permit(:q, :sort, :page)")
       expect(load_draft(draft)[:root]).to eq(:gen_post)
+    end
+
+    it "counts the root of a call it cannot read toward the model's envelope, and still reads no field from it" do
+      draft = described_class.for_controller(controller, source: <<~RUBY)
+        def index = params.permit(:page)
+        def update = params.require(:gen_post).permit(policy(@post).permitted_attributes)
+      RUBY
+      expect(draft).to include("root: :gen_post, model: GenPost").and include("required :title, :string")
+      expect(draft).to include("# TODO: outside the gen_post envelope, so not in this contract: :page")
+      expect(draft).to include("# TODO: could not read this permit call; declare its fields by hand: params.require(:gen_post)")
+    end
+
+    it "roots a draft at the envelope of the only call, even one it cannot read" do
+      scan = described_class.scan("params.require(:post_form).permit(*policy(@p).keys)", model: GenPost)
+      expect([scan.root, scan.scalars, scan.calls]).to eq([:post_form, [], 0])
+      expect(scan.unread.size).to eq(1)
     end
 
     it "roots at the model's envelope even with no parsed fields, and falls back to the columns" do
