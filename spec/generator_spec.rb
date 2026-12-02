@@ -277,6 +277,12 @@ RSpec.describe Permittable::Generator do
       expect(described_class.scan("params.fetch(:user) { |k| { k => 1 } }.permit(:name)").default_roots).to eq([:user])
     end
 
+    it "notes that a safe-navigated permit after a [] lookup answered a request without the root" do
+      expect(described_class.scan("params[:user]&.permit(:name)").default_roots).to eq([:user])
+      expect(described_class.scan("params[:user].permit(:name)").default_roots).to eq([])
+      expect(described_class.scan("params.require(:user)&.permit(:name)").default_roots).to eq([])
+    end
+
     it "scans many unclosed lookups and unreadable calls in near-linear time" do
       ["params[:a, b] ", "params.permit :a, f(x) ", "params.permit(x(", "params.permit(x(1)) ", "params.params.",
        "params.dig(x"].each do |piece|

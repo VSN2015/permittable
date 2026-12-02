@@ -884,11 +884,12 @@ module Permittable
       Call.new(match.begin(0), root&.match?(/\A\w+\z/) ? root.to_sym : nil, [], [], nil, nil, line)
     end
 
-    # Whether a root lookup is a `fetch` with a default (an argument or a
-    # block): one the legacy call answered for a request without the root.
+    # Whether a root lookup answers a request without the root: a `fetch` with
+    # a default (an argument or a block), or a `[]` followed by `&.permit`,
+    # which gets nil and permits nothing. `require` raises instead.
     def fetch_default?(masked, match)
-      index = [7, 8, 9].find { |group| match.begin(group) }
-      index && masked[match.end(index)...match.end(0)].match?(/\A\s*(?:,|\)\s*\{)/)
+      index = (4..9).find { |group| match.begin(group) }
+      index && masked[match.end(index)...match.end(0)].match?(index < 7 ? /\A\s*\]\s*&\./ : /\A\s*(?:,|\)\s*\{)/)
     end
 
     # A call's argument text and where the call ends, or nil when there is
