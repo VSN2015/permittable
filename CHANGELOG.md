@@ -1,5 +1,10 @@
 <!-- CHANGELOG.md — format: docs/changelog-format.md -->
 
+## Unreleased
+
+### Fixed
+- **`permittable:openapi`, `:generate` and `:audit` now load every engine's controllers on Rails 6.1 with the classic autoloader.** They eager-loaded the app alone, so an in-app or mounted engine's contracts were missing from the export and its controllers got no drafts; they now eager-load like Rails' boot does. (#PR)
+
 ## 0.17.0 (2026-11-22)
 <!-- title: rootless contracts refuse router keys, stricter strings and integer enums, and GET contracts exported as query parameters -->
 

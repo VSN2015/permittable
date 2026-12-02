@@ -231,6 +231,15 @@ module Permittable
       end
     end
 
+    # Loads every controller the way Rails' own boot does. The classic
+    # autoloader's `Rails.application.eager_load!` covers the app's own
+    # eager_load_paths only (Rails 6.1), so an in-app or mounted engine's
+    # controllers stayed unloaded and the tasks skipped them; the namespaces
+    # hold the app and every engine. Zeitwerk loads them all either way.
+    def eager_load_app!
+      ::Rails.application.config.eager_load_namespaces.each(&:eager_load!)
+    end
+
     # Every controller class a Rails route can reach, for the rake tasks:
     # ActionController::Metal and everything below it. The tasks used to
     # collect ActionController::Base and ::API descendants only, so a bare

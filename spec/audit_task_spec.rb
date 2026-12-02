@@ -347,6 +347,10 @@ RSpec.describe "permittable:audit and permittable:openapi with a mounted engine"
       module Billing
         class RefundsController < ActionController::Base
           def create = head(:created)
+
+          private
+
+          def refund_params = params.require(:refund).permit(:amount)
         end
       end
     RUBY
@@ -431,5 +435,58 @@ RSpec.describe "permittable:audit and permittable:openapi with a mounted engine"
       expect(doc["paths"].keys).to include("/billing/invoices")
       expect(doc.fetch("x-permittable-controllers", {})).not_to have_key("billing/invoices")
     end
+  end
+end
+
+# Rails 6.1 with the classic autoloader: Application#eager_load! is
+# Engine#eager_load! on the app alone, so an in-app engine's controllers were
+# never loaded and every task silently skipped them. Rails' own boot walks
+# config.eager_load_namespaces, which the tasks now do too. Zeitwerk loads the
+# engine through the app's autoloaders, so only 6.1 can show the difference.
+RSpec.describe "permittable tasks with a mounted engine under the classic autoloader", :integration do
+  before(:all) do
+    require "rails"
+  rescue LoadError
+    skip "railties is not available in this bundle"
+  end
+
+  before do
+    skip "the classic autoloader was removed in Rails 7.0" if Rails::VERSION::MAJOR > 6
+  end
+
+  # The export and the generator run first: the audit constantizes every
+  # routed controller, which would load the engine's by itself and hide the bug.
+  CLASSIC_ENGINE_SCRIPT = MOUNTED_ENGINE_SCRIPT
+                          .sub("config.eager_load = false", "config.autoloader = :classic\n  config.eager_load = false")
+                          .sub("print JSON.generate(",
+                               "openapi = run_task(\"permittable:openapi\")\n" \
+                               "generate = run_task(\"permittable:generate\")\n" \
+                               "print JSON.generate(\"first_openapi\" => openapi, \"generate\" => generate, ")
+                          .freeze
+
+  def self.results
+    @results ||= Dir.mktmpdir do |dir|
+      root = File.join(dir, "app")
+      MOUNTED_ENGINE_FILES.each do |relative, source|
+        FileUtils.mkdir_p(File.dirname(File.join(root, relative)))
+        File.write(File.join(root, relative), source)
+      end
+      env = { "PERMITTABLE_PROBE_ROOT" => root, "RAILS_ENV" => "test" }
+      out, err, status = Open3.capture3(env, RbConfig.ruby, "-I", File.expand_path("../lib", __dir__),
+                                        "-e", CLASSIC_ENGINE_SCRIPT)
+      raise "Rails boot failed:\n#{err}" unless status.success?
+
+      JSON.parse(out)
+    end
+  end
+
+  let(:results) { self.class.results }
+
+  it "exports the engine's contracts" do
+    expect(JSON.parse(results["first_openapi"]["out"])["paths"].keys).to include("/billing/invoices")
+  end
+
+  it "drafts for the engine's controllers" do
+    expect(results["generate"]["out"]).to include("Billing::RefundsController")
   end
 end
