@@ -15,8 +15,9 @@ module Permittable
     # without second-guessing a declaration that merely differs in flavour.
     #
     # The numeric group deliberately includes :boolean — a boolean stored as
-    # an integer 0/1 is a real legacy pattern, and ActiveRecord casts cleanly
-    # between all of them. The temporal group is one group for the same
+    # an integer 0/1 is a real legacy pattern. The guard does NOT catch a
+    # fraction an integer column truncates or a number cast to a boolean.
+    # The temporal group is one group for the same
     # reason: a :date contract on a datetime column is a narrowing, not drift.
     #
     # Anything absent here — :json, :jsonb, :binary, an adapter's own :inet or
