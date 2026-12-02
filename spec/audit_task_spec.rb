@@ -508,7 +508,10 @@ RSpec.describe "permittable:audit[strict] with dynamic and endpoint routes", :in
       { "out" => out.string, "err" => err.string, "aborted" => aborted }
     end
 
-    print JSON.generate("audit" => run_task("permittable:audit", "strict"))
+    audit = run_task("permittable:audit", "strict")
+    # The way an initializer would accept the legacy routes' risk.
+    Permittable.audit_ignore = ["(dynamic :controller)", "(endpoint)", "accounts", "hooks"]
+    print JSON.generate("audit" => audit, "ignored" => run_task("permittable:audit", "strict"))
   RUBY
 
   def self.results
@@ -542,6 +545,12 @@ RSpec.describe "permittable:audit[strict] with dynamic and endpoint routes", :in
     expect(audit["out"]).to match(%r{POST\s+/hook\s+receive\s+no contract — ACCEPTS A BODY})
     expect(audit["out"]).to match(%r{POST\s+/guarded\s+receive\s+enforce})
     expect(audit["out"]).not_to include("no route reaches")
+  end
+
+  it "passes [strict] once audit_ignore names the dynamic routes' keys" do
+    ignored = self.class.results["ignored"]
+    expect(ignored["aborted"]).to be(false), ignored["err"]
+    expect(ignored["out"]).to match(/^Ignored by Permittable\.audit_ignore .*\n  \(dynamic :controller\)#\*  POST/)
   end
 
   it "counts every one of them toward the gate" do

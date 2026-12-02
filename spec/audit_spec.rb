@@ -1632,7 +1632,7 @@ RSpec.describe Permittable::Audit do
     end
 
     it "is left out of the counts by naming it in audit_ignore" do
-      _routes, found = dynamic_audit(ignore: [described_class::UNAUDITED_KEYS[:controller]]) { post ":controller/x", action: "go" }
+      _routes, found = dynamic_audit(ignore: [Permittable::UNAUDITED_KEYS[:controller]]) { post ":controller/x", action: "go" }
       expect(described_class.summary(found)).to include(actions: 0, uncovered_with_body: 0)
       expect(described_class.format(found)).to include("Ignored by Permittable.audit_ignore")
     end

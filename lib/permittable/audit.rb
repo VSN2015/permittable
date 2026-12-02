@@ -127,11 +127,10 @@ module Permittable
         .sort_by { |entry| [entry.controller, entry.path, entry.verb.to_s] }
     end
 
-    # What a route the audit cannot list per action is listed under (a key of
-    # the descriptor's `unaudited:`), and what Permittable.audit_ignore names
-    # to leave it out.
-    UNAUDITED_KEYS = { controller: "(dynamic :controller)", endpoint: "(endpoint)" }.freeze
-
+    # What a route the audit cannot list per action is listed under is
+    # Permittable::UNAUDITED_KEYS (a key of the descriptor's `unaudited:`):
+    # what Permittable.audit_ignore names to leave it out.
+    #
     # What such a row says in place of "no contract".
     UNAUDITED_NOTES = {
       controller: "dynamic :controller route — not audited, replace it with explicit routes",
