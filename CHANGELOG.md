@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Changed
-- **The guide now says what `check_column_types` does not catch and which messages `violate!` uses.** The numeric group lets a `:float` over an integer column truncate `"2.9"` to `2`, and `violate!` in `finalize` ignores the field's own `message:` Hash. Docs only. (#PR)
+- **The guide now says what `check_column_types` does not catch and which messages `violate!` uses.** The numeric group lets a `:float` over an integer column truncate `"2.9"` to `2`, and `violate!` in `finalize` ignores the field's own `message:` Hash. Docs only. (#200)
 
 ## 0.17.0 (2026-11-22)
 <!-- title: rootless contracts refuse router keys, stricter strings and integer enums, and GET contracts exported as query parameters -->
