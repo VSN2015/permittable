@@ -218,14 +218,14 @@ RSpec.describe Permittable::Generator do
     end
 
     it "shortens a long call to its first line, and keeps it beside the readable ones" do
-      scan = described_class.scan("params.permit(:q)\nparams.require(:user).permit(*#{'x' * 200}(1))")
+      scan = described_class.scan("params.require(:user).permit(:q)\nparams.require(:user).permit(*#{'x' * 200}(1))")
       expect(scan.scalars).to eq(%i[q])
       expect(scan.unread.first.length).to be <= 83
       expect(scan.unread.first).to end_with("...")
     end
 
     it "keeps the call's own TODO beside a readable one" do
-      both = described_class.scan("params.permit(:name)\nparams.require(:user).permit(*policy(@u).keys)")
+      both = described_class.scan("params.require(:user).permit(:name)\nparams.require(:user).permit(*policy(@u).keys)")
       expect([both.scalars, both.unread.size]).to eq([%i[name], 1])
     end
   end
@@ -277,18 +277,31 @@ RSpec.describe Permittable::Generator do
       expect(described_class.scan("params.fetch(:user) { |k| { k => 1 } }.permit(:name)").default_roots).to eq([:user])
     end
 
+    it "notes the missing root of an unreadable call too, when its root wins" do
+      expect(described_class.scan("params.fetch(:post, {}).permit(policy(x).keys)").default_roots).to eq([:post])
+      expect(described_class.scan("params[:post]&.permit(f(x))").default_roots).to eq([:post])
+      expect(described_class.scan("params.require(:post).permit(f(x))").default_roots).to eq([])
+    end
+
     it "notes that a safe-navigated permit after a [] lookup answered a request without the root" do
       expect(described_class.scan("params[:user]&.permit(:name)").default_roots).to eq([:user])
       expect(described_class.scan("params[:user].permit(:name)").default_roots).to eq([])
       expect(described_class.scan("params.require(:user)&.permit(:name)").default_roots).to eq([])
     end
 
+    # Four times the input takes about four times as long when the scan is
+    # linear and sixteen when it is quadratic; a ratio, not a clock limit, so
+    # a loaded machine does not fail it.
     it "scans many unclosed lookups and unreadable calls in near-linear time" do
+      seconds = lambda do |piece, times|
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        described_class.scan(piece * times)
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      end
       ["params[:a, b] ", "params.permit :a, f(x) ", "params.permit(x(", "params.permit(x(1)) ", "params.params.",
        "params.dig(x"].each do |piece|
-        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        described_class.scan(piece * 3500)
-        expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 3
+        seconds.call(piece, 100)
+        expect(seconds.call(piece, 3200)).to be < 8 * [seconds.call(piece, 800), 0.05].max
       end
     end
 
@@ -836,8 +849,13 @@ RSpec.describe Permittable::Generator do
       scan = described_class.scan("params.require(:gen_article).permit(*policy(@a).keys)")
       draft = described_class.draft(model: GenArticle, scan: scan)
       expect(draft).to include("root: :gen_article").and include("optional :title")
-      expect(draft).to include("# TODO: could not read this permit call; declare its fields by hand: " \
+      expect(draft).to include("# TODO: could not read this params call; declare its fields by hand: " \
                                "params.require(:gen_article).permit(*policy(@a).keys)")
+    end
+
+    it "words the missing-root TODO for the spelling that answered the request" do
+      draft = described_class.draft(model: GenArticle, scan: described_class.scan("params[:gen_article]&.permit(:title)"))
+      expect(draft).to include("# TODO: legacy accepted a request without `gen_article` (a `fetch` default or `&.permit` answered it)")
     end
 
     it "drafts a TODO, with the columns, for permit!, which names no fields" do
@@ -2060,13 +2078,21 @@ RSpec.describe Permittable::Generator do
       RUBY
       expect(draft).to include("root: :gen_post, model: GenPost").and include("required :title, :string")
       expect(draft).to include("# TODO: outside the gen_post envelope, so not in this contract: :page")
-      expect(draft).to include("# TODO: could not read this permit call; declare its fields by hand: params.require(:gen_post)")
+      expect(draft).to include("# TODO: could not read this params call; declare its fields by hand: params.require(:gen_post)")
     end
 
     it "counts the root of an expect call it cannot read toward the model's envelope" do
       source = "params.permit(:page)\nparams.expect(gen_post: [:title, *policy(@p).extra])"
       scan = described_class.scan(source, model: GenPost)
       expect([scan.root, scan.scalars, scan.unread.size]).to eq([:gen_post, [], 1])
+    end
+
+    it "lets the root of a call it cannot read compete with a rootless call's fields" do
+      source = "def index = params.permit(:page)\nparams.require(:gen_user).permit(policy(@post).permitted_attributes)"
+      [nil, GenPost].each do |model|
+        scan = described_class.scan(source, model: model)
+        expect([scan.root, scan.scalars, scan.unread.size]).to eq([:gen_user, [], 1])
+      end
     end
 
     it "roots a draft at the envelope of the only call, even one it cannot read" do

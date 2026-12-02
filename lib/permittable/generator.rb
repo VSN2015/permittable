@@ -858,14 +858,14 @@ module Permittable
     # method call among them, or a lookup wrapped in another call — is an
     # unread Call instead (see unread_call), which scan keeps as a TODO: no
     # field is read out of it, since where it ends is a guess, but its root
-    # counts toward choose_root. `permit!` names no keys,
+    # counts toward choose_root (as one field would). `permit!` names no keys,
     # and is the one argument kept as unparsed.
     def permit_call(source, masked, match)
       root = (1..9).filter_map { |index| group(source, match, index) }.first
-      return unread_call(source, match, root) if match.begin(12)
+      return unread_call(source, match, root, fetch_default?(masked, match)) if match.begin(12)
 
       args, finish = match.begin(11) ? ["permit!", match.end(0)] : call_args(source, masked, match, 10)
-      return unread_call(source, match, root) if finish == :unreadable
+      return unread_call(source, match, root, fetch_default?(masked, match)) if finish == :unreadable
       return nil unless args
 
       return Call.new(match.begin(0), nil, split_args(args), []) unless root
@@ -877,11 +877,11 @@ module Permittable
 
     # A call it cannot read: no fields, its root (a plain key, else rootless)
     # and its first line, shortened.
-    def unread_call(source, match, root)
+    def unread_call(source, match, root, default_root = nil)
       head = source[match.begin(0), UNREAD_SPELLING_LIMIT + 1]
       line = head.lines.first.to_s.strip.gsub(/\s+/, " ")
       line = "#{line[0, UNREAD_SPELLING_LIMIT]}..." if head.length > UNREAD_SPELLING_LIMIT && !head.include?("\n")
-      Call.new(match.begin(0), root&.match?(/\A\w+\z/) ? root.to_sym : nil, [], [], nil, nil, line)
+      Call.new(match.begin(0), root&.match?(/\A\w+\z/) ? root.to_sym : nil, [], [], nil, default_root, line)
     end
 
     # Whether a root lookup answers a request without the root: a `fetch` with
@@ -975,8 +975,9 @@ module Permittable
       calls = calls.reject { |call| exclude.include?(call.root) }
       return preferred if preferred && calls.any? { |call| call.root == preferred }
 
-      scores = calls.group_by(&:root).transform_values do |same|
-        same.flat_map { |call| call.fields.filter_map { |arg| parse_arg(arg)&.at(1) } }.uniq.size
+      scores = calls.group_by(&:root).to_h do |root, same|
+        fields = same.flat_map { |call| call.fields.filter_map { |arg| parse_arg(arg)&.at(1) } }.uniq.size
+        [root, fields + (root && same.any?(&:unread) ? 1 : 0)]
       end
       scores = envelopes_first(scores) unless preferred
       best = scores.each_with_index.max_by { |(root, score), index| [score, root ? 1 : 0, -index] }
@@ -997,7 +998,7 @@ module Permittable
     # under its own root, or as rootless keys, so the TODO says where they
     # belong rather than that they could not be read.
     def merge_call(result, call)
-      return if call.unread
+      return if call.unread && call.root != result.root
 
       if call.root == result.root
         result.default_roots |= [call.root] if call.default_root
@@ -1326,7 +1327,7 @@ module Permittable
       Array(scan.conflicts).map { |conflict| "# TODO: #{conflict}" } +
         scan.unparsed.map { |arg| "# TODO: could not parse from the permit call: #{arg}" } +
         Array(scan.default_roots).map { |root| default_root_todo(root) } +
-        Array(scan.unread).map { |call| "# TODO: could not read this permit call; declare its fields by hand: #{call}" } +
+        Array(scan.unread).map { |call| "# TODO: could not read this params call; declare its fields by hand: #{call}" } +
         scan.other_envelopes.to_h.flat_map do |root, spellings|
           spellings.map { |spelling| "# TODO: belongs to another envelope (#{root}): #{spelling}" }
         end +
@@ -1334,10 +1335,10 @@ module Permittable
         Array(scan.rootless).map { |arg| "# TODO: outside the #{scan.root} envelope, so not in this contract: #{arg}" }
     end
 
-    # `params.fetch(:user, {}).permit(...)` answers a request with no `user`
-    # key, which a contract with a root cannot.
+    # `params.fetch(:user, {}).permit(...)` and `params[:user]&.permit(...)`
+    # answer a request with no `user` key, which a contract with a root cannot.
     def default_root_todo(root)
-      "# TODO: legacy accepted a request without `#{root}` (params.fetch with a default); " \
+      "# TODO: legacy accepted a request without `#{root}` (a `fetch` default or `&.permit` answered it); " \
         "a root: contract answers 400 for it"
     end
 
