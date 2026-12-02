@@ -108,15 +108,15 @@ module Permittable
     # same root — the root spelled `:user`, `"user"` or `'user'` (ROOT; groups
     # 1-3, 4-6 and 7-9 for the three lookups. A String root's content is
     # masked, so it is read back by offset like any argument). Each lookup
-    # closes its own way: only `fetch` takes a default. The permit may be
-    # called with `&.`. The args capture (group 10) tolerates brackets and
-    # newlines but not parentheses. Without parentheses (`permit :name,
+    # closes its own way: only `fetch` takes a default. Any of the dots may be
+    # `&.`, `params&.require(:user)&.permit(...)` included. The args capture
+    # (group 10) tolerates brackets and newlines but not parentheses. Without parentheses (`permit :name,
     # :email`, common in older controllers) it is empty and the arguments run
     # to the end of the statement: see call_args. `permit!` (group 11) has no
     # arguments to read, and an opening parenthesis (group 12) means a method
     # call in the arguments: see permit_call.
     ROOT = /\s*(?::(\w+)|"([^"\n]*)"|'([^'\n]*)')\s*/
-    PERMIT_CALL = /#{PARAMS}\s*(?:\.\s*require\(#{ROOT}\)|\[#{ROOT}\]|\.\s*fetch\(#{ROOT}(?:,[^()]*)?\))?\s*&?\.\s*
+    PERMIT_CALL = /#{PARAMS}\s*(?:&?\.\s*require\(#{ROOT}\)|\[#{ROOT}\]|&?\.\s*fetch\(#{ROOT}(?:,[^()]*)?\))?\s*&?\.\s*
                    permit(?:\(([^()]*)\)|[ \t]+(?=[^\s(])|(!)|(\())/mx
 
     # A trailing `if`/`unless`/`rescue` modifier on a paren-less call, which
@@ -132,7 +132,7 @@ module Permittable
     # PERMIT_CALL: brackets and newlines are fine, a parenthesis means a
     # method call in the arguments and the whole call is skipped rather than
     # half-read.
-    EXPECT_CALL = /#{PARAMS}\s*\.\s*expect(?:\(([^()]*)\)|[ \t]+(?=[^\s(]))/m
+    EXPECT_CALL = /#{PARAMS}\s*&?\.\s*expect(?:\(([^()]*)\)|[ \t]+(?=[^\s(]))/m
 
     # The required root envelope of an expect call: `user: [...]`, where the
     # brackets hold fields. Which brackets hold fields is `envelope`'s call,

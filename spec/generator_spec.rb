@@ -213,12 +213,20 @@ RSpec.describe Permittable::Generator do
       "[]" => "params[:user].permit(:name, :age)",
       "fetch with a default" => "params.fetch(:user, {}).permit(:name, :age)",
       "fetch" => "params.fetch(:user).permit(:name, :age)",
-      "a safe-navigated permit" => "params.require(:user)&.permit(:name, :age)"
+      "a safe-navigated permit" => "params.require(:user)&.permit(:name, :age)",
+      "a safe-navigated params and require" => "params&.require(:user).permit(:name, :age)",
+      "a safe-navigated params, require and permit" => "params&.require(:user)&.permit(:name, :age)",
+      "a safe-navigated params and fetch" => "params&.fetch(:user, {}).permit(:name, :age)",
+      "a safe-navigated params and expect" => "params&.expect(user: [:name, :age])"
     }.each do |label, source|
       it "reads #{label} as the same root and fields as require(:user).permit" do
         scan = described_class.scan(source)
         expect([scan.calls, scan.root, scan.scalars]).to eq([1, :user, %i[name age]])
       end
+    end
+
+    it "reads a safe-navigated params.permit as the rootless call" do
+      expect(described_class.scan("params&.permit(:name)").scalars).to eq(%i[name])
     end
 
     it "gives [] and require no comma tail, as a fetch default has" do
