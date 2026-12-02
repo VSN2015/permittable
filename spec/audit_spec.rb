@@ -1511,7 +1511,7 @@ RSpec.describe Permittable::Audit do
   # names. Rails fills the default `index` for the segment, so the route was
   # audited as index alone ("action not found") while POST /accounts/update
   # reached `update` with no contract and [strict] passed.
-  describe "a route with a dynamic :action segment" do
+  describe "a route with a dynamic :action segment", :dynamic_segments do
     before do
       # Real, named controllers: the expansion reads the class a route's
       # `controller:` key names.
@@ -1620,7 +1620,7 @@ RSpec.describe Permittable::Audit do
   # A `:controller` segment reaches whichever controller the client names, so
   # no row could be listed for it: the route was dropped, and a POST through
   # it reached an action with no contract while [strict] passed.
-  describe "a route with a dynamic :controller segment" do
+  describe "a route with a dynamic :controller segment", :dynamic_segments do
     def dynamic_audit(ignore: [], &draw)
       route_set = ActionDispatch::Routing::RouteSet.new
       route_set.draw(&draw)

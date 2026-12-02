@@ -446,14 +446,15 @@ RSpec.describe "permittable:audit[strict] with dynamic and endpoint routes", :in
   end
 
   DYNAMIC_ROUTES_FILES = {
-    "config/routes.rb" => <<~RUBY,
-      Rails.application.routes.draw do
-        post "accounts/:action", controller: "accounts"
-        match ":controller/:action/x", via: :post
-        post "hook", to: HooksController.action(:receive)
-        post "guarded", to: GuardedController.action(:receive)
-      end
-    RUBY
+    # The dynamic routes are drawn only where Rails still routes them (see
+    # spec/support/dynamic_segments.rb); the endpoint ones always are.
+    "config/routes.rb" => [
+      "Rails.application.routes.draw do",
+      (['  post "accounts/:action", controller: "accounts"', '  match ":controller/:action/x", via: :post'] if DynamicSegments::SUPPORTED),
+      '  post "hook", to: HooksController.action(:receive)',
+      '  post "guarded", to: GuardedController.action(:receive)',
+      "end\n"
+    ].flatten.compact.join("\n"),
     "app/controllers/accounts_controller.rb" => <<~RUBY,
       class AccountsController < ActionController::Base
         def update = head(:ok)
@@ -532,28 +533,38 @@ RSpec.describe "permittable:audit[strict] with dynamic and endpoint routes", :in
 
   let(:audit) { self.class.results["audit"] }
 
-  it "fails [strict] on the action a dynamic :action segment reaches" do
+  it "fails [strict] on the action a dynamic :action segment reaches", :dynamic_segments do
     expect(audit["aborted"]).to be(true), audit["out"]
     expect(audit["out"]).to match(%r{POST\s+/accounts/update\s+update\s+no contract — ACCEPTS A BODY})
   end
 
-  it "lists a dynamic :controller route as not audited and counts it" do
+  it "lists a dynamic :controller route as not audited and counts it", :dynamic_segments do
     expect(audit["out"]).to match(%r{POST\s+/\{controller\}/\{action\}/x\s+\*\s+dynamic :controller route — not audited.*ACCEPTS A BODY})
   end
 
   it "audits a controller action lambda and does not call its contract stale" do
+    expect(audit["aborted"]).to be(true), audit["out"]
     expect(audit["out"]).to match(%r{POST\s+/hook\s+receive\s+no contract — ACCEPTS A BODY})
     expect(audit["out"]).to match(%r{POST\s+/guarded\s+receive\s+enforce})
     expect(audit["out"]).not_to include("no route reaches")
   end
 
-  it "passes [strict] once audit_ignore names the dynamic routes' keys" do
+  it "passes [strict] once audit_ignore names the routes' keys" do
     ignored = self.class.results["ignored"]
     expect(ignored["aborted"]).to be(false), ignored["err"]
-    expect(ignored["out"]).to match(/^Ignored by Permittable\.audit_ignore .*\n  \(dynamic :controller\)#\*  POST/)
   end
 
-  it "counts every one of them toward the gate" do
+  it "lists the dynamic :controller route among the ignored", :dynamic_segments do
+    expect(self.class.results["ignored"]["out"])
+      .to match(/^Ignored by Permittable\.audit_ignore .*\n  \(dynamic :controller\)#\*  POST/)
+  end
+
+  it "counts every one of them toward the gate", :dynamic_segments do
     expect(audit["err"]).to include("3 routed actions accept a request body with no contract covering it")
+  end
+
+  # Where Rails cannot draw a dynamic route, the endpoint route is the only gap.
+  it "counts the endpoint route toward the gate" do
+    expect(audit["err"]).to match(/\d routed actions? accepts? a request body with no contract covering it/)
   end
 end
