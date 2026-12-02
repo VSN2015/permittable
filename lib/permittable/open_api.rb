@@ -1081,14 +1081,51 @@ module Permittable
         # variant by variant: drop_shadowed takes the first descriptor it
         # sees for a path and verb as the route Rails dispatches it to.
         verb.split("|").flat_map do |single|
-          variants.map do |path, shadows|
-            descriptor = { controller: requirements[:controller], action: requirements[:action],
-                           verb: single.downcase, path: path, route: id, unconditional: unconditional }
-            descriptor = descriptor.merge(defaults: defaults) unless defaults.empty?
-            shadows.empty? ? descriptor : descriptor.merge(shadows: shadows)
+          variants.flat_map do |path, shadows|
+            route_actions(route, path).map do |action, action_path|
+              descriptor = { controller: requirements[:controller], action: action,
+                             verb: single.downcase, path: action_path, route: id, unconditional: unconditional }
+              descriptor = descriptor.merge(defaults: defaults) unless defaults.empty?
+              shadows.empty? ? descriptor : descriptor.merge(shadows: shadows)
+            end
           end
         end
       end
+    end
+
+    # [[action, path], ...] that one variant of a route reaches. Usually the
+    # route's own action. A path with an `:action` segment (`post
+    # "accounts/:action"`, `post "plain(/:action)"`) is every action its
+    # controller has that the segment can take: the ones the `action:`
+    # constraint allows, each with its name put in the path (Rails fills the
+    # default `index` for the segment, which is not what a request for
+    # /accounts/update reaches). A variant that leaves an optional segment
+    # out reaches the route's default action. shortcut: the controller's
+    # `action_methods` is the list, so an action reached only through
+    # `action_missing` or an implicit template is not expanded; use explicit
+    # routes for those.
+    def route_actions(route, path)
+      action = route.requirements[:action]
+      unless path.include?("{action}")
+        action = route.defaults[:action] if action.is_a?(Regexp) && route.respond_to?(:defaults)
+        return action.nil? || action.is_a?(Regexp) ? [] : [[action, path]]
+      end
+
+      # The concern's own public methods (permitted_params, ...) are hooks,
+      # not actions the app wrote, so they are left out of the expansion.
+      listed = routed_controller(route.requirements[:controller])&.action_methods.to_a -
+               Permittable.public_instance_methods.map(&:to_s)
+      allowed = route.path.requirements[:action] if route.path.respond_to?(:requirements)
+      listed.select { |name| allowed.nil? || name.match?(/\A(?:#{allowed})\z/) }
+            .map { |name| [name, path.sub("{action}", name)] }
+    end
+
+    # The controller class a route's `controller:` key names, or nil.
+    def routed_controller(key)
+      return unless key.is_a?(String)
+
+      found = ActiveSupport::Inflector.safe_constantize("#{ActiveSupport::Inflector.camelize(key)}Controller")
+      found if found.is_a?(Class) && found.respond_to?(:action_methods)
     end
 
     # The names a route fills from its `defaults:` (`scope`, `resources` and

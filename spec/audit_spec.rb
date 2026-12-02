@@ -1506,4 +1506,100 @@ RSpec.describe Permittable::Audit do
       end
     end
   end
+
+  # A route with an `:action` segment answers whatever action the client
+  # names. Rails fills the default `index` for the segment, so the route was
+  # audited as index alone ("action not found") while POST /accounts/update
+  # reached `update` with no contract and [strict] passed.
+  describe "a route with a dynamic :action segment" do
+    before do
+      # Real, named controllers: the expansion reads the class a route's
+      # `controller:` key names.
+      stub_const("DynAccountsController", Class.new(ActionController::Base) do
+        include Permittable
+        permit_params(:update) { required :name, :string }
+        def update = head(:ok)
+        def destroy = head(:ok)
+      end)
+      stub_const("DynPlainController", Class.new(ActionController::Base) do
+        def update = head(:ok)
+        def create = head(:ok)
+        def index = head(:ok)
+      end)
+    end
+
+    def audit(&draw)
+      route_set = ActionDispatch::Routing::RouteSet.new
+      route_set.draw(&draw)
+      routes = Permittable::OpenAPI.rails_routes(Struct.new(:routes).new(route_set))
+      described_class.entries(controllers: [DynAccountsController, DynPlainController], routes: routes, root: nil)
+    end
+
+    def rows(found)
+      found.map { |entry| [entry.controller, entry.action, entry.verb, entry.path] }
+    end
+
+    it "audits every action of the controller, each under its own path" do
+      found = audit { post "accounts/:action", controller: "dyn_accounts" }
+      expect(rows(found)).to contain_exactly(
+        ["dyn_accounts", "update", "post", "/accounts/update"],
+        ["dyn_accounts", "destroy", "post", "/accounts/destroy"]
+      )
+    end
+
+    it "reports each expanded action as covered, lazy or uncovered like an explicit route" do
+      found = audit { post "accounts/:action", controller: "dyn_accounts" }.to_h { |e| [e.action, e] }
+      expect(found["update"]).to be_lazy
+      expect(found["destroy"]).not_to be_covered
+      expect(described_class.summary(found.values)).to include(actions: 2, lazy: 1, uncovered_with_body: 1)
+    end
+
+    it "does not count the gem's own public methods as actions" do
+      found = audit { post "accounts/:action", controller: "dyn_accounts" }
+      expect(found.map(&:action)).not_to include("permitted_params", "render_invalid_parameters")
+    end
+
+    it "reaches the default action and every action through an optional segment" do
+      found = audit { post "plain(/:action)", controller: "dyn_plain" }
+      expect(rows(found)).to contain_exactly(
+        ["dyn_plain", "index", "post", "/plain"],
+        ["dyn_plain", "index", "post", "/plain/index"],
+        ["dyn_plain", "update", "post", "/plain/update"],
+        ["dyn_plain", "create", "post", "/plain/create"]
+      )
+    end
+
+    it "limits the expansion to what an action: constraint allows" do
+      found = audit { post "plain/:action", controller: "dyn_plain", action: /update|index/ }
+      expect(rows(found).map { |row| row[1] }).to contain_exactly("update", "index")
+    end
+
+    it "reaches no action when a constrained optional segment is left out" do
+      found = audit { post "plain(/:action)", controller: "dyn_plain", action: /update/ }
+      expect(rows(found)).to eq([["dyn_plain", "update", "post", "/plain/update"]])
+    end
+
+    it "leaves an action an earlier explicit route answers to that route" do
+      found = audit do
+        post "plain/update", to: "dyn_plain#create"
+        post "plain/:action", controller: "dyn_plain"
+      end
+      expect(rows(found)).to include(["dyn_plain", "create", "post", "/plain/update"])
+      expect(rows(found)).not_to include(["dyn_plain", "update", "post", "/plain/update"])
+    end
+
+    it "counts an uncovered body action reached only through the segment toward [strict]" do
+      found = audit { post "plain/:action", controller: "dyn_plain" }
+      expect(described_class.summary(found)[:uncovered_with_body]).to eq(3)
+    end
+
+    it "gives the export the literal paths, not an {action} template" do
+      route_set = ActionDispatch::Routing::RouteSet.new
+      route_set.draw { post "accounts/:action", controller: "dyn_accounts" }
+      doc = Permittable::OpenAPI.document(controllers: [DynAccountsController],
+                                          routes: Permittable::OpenAPI.rails_routes(Struct.new(:routes).new(route_set)))
+      expect(doc["paths"].keys).to eq(["/accounts/update"])
+      expect(doc["paths"]["/accounts/update"]).to have_key("post")
+    end
+  end
 end
