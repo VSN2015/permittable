@@ -185,6 +185,17 @@ RSpec.describe Permittable::Generator do
       end
     end
 
+    {
+      "parenthesised" => "params.expect(user: [:name, *policy(a).keys])",
+      "paren-less" => "params.expect user: [:name, *policy(a).keys]"
+    }.each do |label, source|
+      it "keeps a #{label} expect call with a method call in it as a TODO, with its root and no field" do
+        scan = described_class.scan(source)
+        expect([scan.root, scan.scalars, scan.calls]).to eq([:user, [], 0])
+        expect(scan.unread).to eq([source])
+      end
+    end
+
     it "shortens a long call to its first line, and keeps it beside the readable ones" do
       scan = described_class.scan("params.permit(:q)\nparams.require(:user).permit(*#{'x' * 200}(1))")
       expect(scan.scalars).to eq(%i[q])
@@ -353,9 +364,9 @@ RSpec.describe Permittable::Generator do
       expect(scan.arrays).to eq(%i[tag_names])
     end
 
-    it "skips a call whose arguments contain a method call, rather than half-reading it" do
+    it "reads no field from a call whose arguments contain a method call, rather than half-reading it" do
       scan = described_class.scan("params.expect(user: [:name, *extra_keys()])")
-      expect(scan).not_to be_found
+      expect([scan.scalars, scan.unread]).to eq([[], ["params.expect(user: [:name, *extra_keys()])"]])
     end
 
     it "merges expect and permit calls from the same controller" do
@@ -2016,6 +2027,12 @@ RSpec.describe Permittable::Generator do
       expect(draft).to include("root: :gen_post, model: GenPost").and include("required :title, :string")
       expect(draft).to include("# TODO: outside the gen_post envelope, so not in this contract: :page")
       expect(draft).to include("# TODO: could not read this permit call; declare its fields by hand: params.require(:gen_post)")
+    end
+
+    it "counts the root of an expect call it cannot read toward the model's envelope" do
+      source = "params.permit(:page)\nparams.expect(gen_post: [:title, *policy(@p).extra])"
+      scan = described_class.scan(source, model: GenPost)
+      expect([scan.root, scan.scalars, scan.unread.size]).to eq([:gen_post, [], 1])
     end
 
     it "roots a draft at the envelope of the only call, even one it cannot read" do

@@ -131,8 +131,9 @@ module Permittable
     # already knows about its own params. Same conservative capture as
     # PERMIT_CALL: brackets and newlines are fine, a parenthesis means a
     # method call in the arguments and the whole call is skipped rather than
-    # half-read.
-    EXPECT_CALL = /#{PARAMS}\s*&?\.\s*expect(?:\(([^()]*)\)|[ \t]+(?=[^\s(]))/m
+    # half-read — it is kept as an unread call instead, group 2 being its
+    # opening parenthesis (see PERMIT_CALL).
+    EXPECT_CALL = /#{PARAMS}\s*&?\.\s*expect(?:\(([^()]*)\)|[ \t]+(?=[^\s(])|(\())/m
 
     # The required root envelope of an expect call: `user: [...]`, where the
     # brackets hold fields. Which brackets hold fields is `envelope`'s call,
@@ -335,7 +336,9 @@ module Permittable
       masked = masked_source(raw)
       permits = matches(masked, PERMIT_CALL).filter_map { |match| permit_call(source, masked, match) }
       expects = matches(masked, EXPECT_CALL).filter_map do |match|
-        args, = call_args(source, masked, match, 1)
+        args, finish = match.begin(2) ? [nil, :unreadable] : call_args(source, masked, match, 1)
+        next unread_call(source, match, source[match.end(0)..][/\A\s*(\w+):/, 1]) if finish == :unreadable
+
         expect_calls(match.begin(0), split_args(args)) if args
       end
       calls = (permits + expects).flatten.sort_by.with_index { |call, index| [call.position, index] }
