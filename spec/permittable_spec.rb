@@ -85,6 +85,13 @@ RSpec.describe Permittable do
         .to raise_error(ArgumentError, /unknown type :money.*supported: string, integer/)
     end
 
+    it "names json among the supported types of an unknown field type, but not for an array's of:" do
+      expect { permittable_class { permit_params(:create) { optional :t, :time } } }
+        .to raise_error(ArgumentError, /unknown type :time.*supported: .*file, json\)/)
+      expect { permittable_class { permit_params(:create) { array :t, of: :time } } }
+        .to raise_error(ArgumentError) { |e| expect(e.message).not_to include("json") }
+    end
+
     it "rejects required + default (default implies optional)" do
       expect { permittable_class { permit_params(:create) { required :a, :string, default: "x" } } }
         .to raise_error(ArgumentError, /required and cannot have a :default/)
@@ -6163,6 +6170,8 @@ RSpec.describe Permittable do
     # InvalidParameters. They are now registered at the first `permit_params`.
     describe "on a bare ActionController::Metal controller, whatever the include order" do
       # `order` lists the modules to include; :permittable marks where.
+      # `rendering: :no_renderers` includes Rendering but not Renderers::All;
+      # `:xml_only` adds Renderers with `use_renderers :xml` and no :json.
       def build_metal(order, rendering: true, &body)
         modules = { callbacks: AbstractController::Callbacks, rescue: ActionController::Rescue,
                     permittable: Permittable }
@@ -6170,10 +6179,12 @@ RSpec.describe Permittable do
           # One at a time, in Rails' own order: `include a, b` puts a in front.
           stack = [ActionController::Head, ActionController::StrongParameters]
           if rendering
-            stack = [AbstractController::Rendering, ActionController::Rendering,
-                     ActionController::Renderers::All] + stack
+            renderers = { no_renderers: [], xml_only: [ActionController::Renderers] }
+                        .fetch(rendering, [ActionController::Renderers::All])
+            stack = [AbstractController::Rendering, ActionController::Rendering, *renderers] + stack
           end
           stack.each { |mod| klass.include mod }
+          klass.use_renderers :xml if rendering == :xml_only
           klass.define_singleton_method(:controller_path) { "metal_order" }
           order.each { |name| klass.include modules.fetch(name) }
           klass.class_eval(&body) if body
@@ -6416,6 +6427,45 @@ RSpec.describe Permittable do
             expect(status).to eq(422)
             expect(type).to start_with("application/problem+json")
             expect(JSON.parse(body)).to include("title" => "Invalid parameters", "status" => 422)
+          end
+
+          # ActionController::Rendering defines `render`, but without
+          # Renderers::All it has no :json renderer: `render json:` answered
+          # 200 text/plain " " and the rejected request looked like a success.
+          { envelope: "application/json", problem: "application/problem+json" }.each do |format, media|
+            %i[no_renderers xml_only].each do |rendering|
+              it "answers 422 under error_format :#{format} with Rendering and #{rendering} but no :json" do
+                Permittable.error_format = format
+                controller = build_metal(order, rendering: rendering) do
+                  permit_params(:create, root: :user, enforce: true) { required :name, :string }
+                  def create = head(:accepted)
+                end
+                status, type, body = dispatch_create(controller, json: { user: { nme: "x" } })
+                expect(status).to eq(422)
+                expect(type).to start_with(media)
+                expect(JSON.parse(body)).to include(format == :problem ? { "status" => 422 } : { "success" => false })
+              end
+            end
+          end
+
+          # A `render` the host wrote answers for itself, whatever renderers
+          # the controller has: the gem must not bypass it.
+          it "keeps calling a host-written render when there is no :json renderer" do
+            controller = build_metal(order, rendering: :no_renderers) do
+              permit_params(:create, root: :user, enforce: true) { required :name, :string }
+              def create = head(:accepted)
+
+              def render(json:, status:, content_type: nil)
+                headers["X-Host-Render"] = "1"
+                self.status = status
+                self.content_type = content_type
+                self.response_body = [json.to_json]
+              end
+            end
+            result = IntegrationHarness.dispatch(controller, :create, method: "POST", json: { user: { nme: "x" } })
+            expect(result.status).to eq(422)
+            expect(result.header("X-Host-Render")).to eq("1")
+            expect(JSON.parse(result.body)).to include("success" => false)
           end
 
           it "delegates to a private render_error defined below permit_params" do
@@ -7060,6 +7110,48 @@ RSpec.describe Permittable do
         expect(build_rootless_controller(wrap: "user") { optional :name, :string }.action_methods)
           .not_to include("process")
         expect(metal.action_methods).not_to include("process")
+      end
+
+      describe "the concern's public methods" do
+        let(:gem_methods) { Permittable.public_instance_methods(false).map(&:to_s) }
+        let(:api) { Class.new(ActionController::API) { include Permittable } }
+
+        it "are never actions, on Base, API and Metal controllers and their subclasses" do
+          metal = Class.new(ActionController::Metal) { include Permittable }
+          base = build_rootless_controller { optional :name, :string }
+          expect(gem_methods).to include("permitted_params", "enforce_params_contract")
+
+          [base, Class.new(base), api, Class.new(api), metal, Class.new(metal)].each do |klass|
+            expect(klass.action_methods.map(&:to_s) & gem_methods).to eq([])
+          end
+        end
+
+        it "are not dispatched by a route naming them" do
+          controller = build_rootless_controller { optional :name, :string }
+
+          %i[enforce_params_contract permitted_params permittable_violations render_invalid_parameters].each do |action|
+            expect { IntegrationHarness.dispatch(controller, action, method: "POST", params: { name: "x" }) }
+              .to raise_error(AbstractController::ActionNotFound)
+          end
+        end
+
+        it "keep the host's own actions, and the memo clears when one is added" do
+          controller = build_rootless_controller { optional :name, :string }
+          expect(controller.action_methods).to include("create", "update")
+
+          controller.define_method(:later) { head :ok }
+          expect(controller.action_methods).to include("later")
+          expect(controller.action_methods.map(&:to_s) & gem_methods).to eq([])
+        end
+
+        it "can still be skipped and called by the host" do
+          controller = build_rootless_controller { optional :name, :string }
+          skipping = Class.new(controller) { skip_before_action :enforce_params_contract }
+
+          expect(controller.public_method_defined?(:permitted_params)).to be(true)
+          result = IntegrationHarness.dispatch(skipping, :create, method: "POST", params: { name: "x" })
+          expect(result.status).to eq(200)
+        end
       end
 
       # The probe is a content-type lookup and a params read, and only a

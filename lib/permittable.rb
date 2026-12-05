@@ -634,8 +634,15 @@ module Permittable
       return [message, false] unless message&.include?("%")
 
       values = { param: param.to_s, code: code.to_s }
-      [message.gsub(/%\{(\w+)\}/) { values.fetch(Regexp.last_match(1).to_sym, Regexp.last_match(0)) },
-       message.match?(/%\{param\}/)]
+      names_param = false
+      text = message.gsub(/%%|%\{(\w+)\}/) do
+        name = Regexp.last_match(1)
+        next "%%" unless name
+
+        names_param = true if name == "param"
+        values.fetch(name.to_sym, Regexp.last_match(0))
+      end
+      [text, names_param]
     end
 
     def default_translation(code)
@@ -721,7 +728,21 @@ module Permittable
     end
   end
 
+  # The concern's own methods are public (hosts and the RSpec helpers call
+  # them), but Rails only treats a method of an abstract ancestor as internal,
+  # so they would be routable actions: POST /users/:action named
+  # enforce_params_contract answered 204 running no action. Extended only
+  # where action_methods exists (not on a plain-Ruby params host). Rails
+  # memoizes in @action_methods and clears it in clear_action_methods!, so
+  # this reuses that ivar rather than keeping its own.
+  module ActionMethods
+    def action_methods
+      @action_methods ||= super - Permittable.public_instance_methods(false).map!(&:to_s)
+    end
+  end
+
   included do
+    extend ActionMethods if respond_to?(:action_methods)
     class_attribute :permittable_contracts, instance_accessor: false, default: []
     # The skips of enforce_params_contract SkipRecorder saw (see Audit).
     class_attribute :permittable_skips, instance_accessor: false, default: nil
@@ -1934,7 +1955,7 @@ module Permittable
       else
         assert_opts!(name, opts, SCALAR_OPTS)
         field = { name: name, kind: :scalar, required: required,
-                  type: scalar_type!(name, type || :string), **opts }
+                  type: scalar_type!(name, type || :string, [*SCALAR_TYPES, JSON_TYPE]), **opts }
         validate_scalar_opts!(field)
       end
       @fields << field
@@ -1956,12 +1977,14 @@ module Permittable
             "(allowed: #{allowed.map(&:inspect).join(', ')})"
     end
 
-    def scalar_type!(name, type)
+    # `listed` is what the message names: a field also takes :json, an array's
+    # `of:` does not. :json is handled before this is reached, so only the text differs.
+    def scalar_type!(name, type, listed = SCALAR_TYPES)
       type = type.to_sym
       return type if SCALAR_TYPES.include?(type)
 
       raise ArgumentError, "#{LABEL}: field :#{name} has unknown type :#{type} " \
-                           "(supported: #{SCALAR_TYPES.join(', ')})"
+                           "(supported: #{listed.join(', ')})"
     end
 
     def nested_fields!(name, &)

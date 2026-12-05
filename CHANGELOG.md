@@ -5,6 +5,11 @@
 ### Fixed
 - **`check_column_types` refuses `:date` over a `time` column or an `attribute :x, :time` with no column.** Every value was cast to `NULL` and stored as nothing, so `optional :opens_at, :date` now raises `ArgumentError` at class load. Declare it `:datetime` (keeps the time of day) or migrate the column. (#195)
 - **The enum `in:` refusal no longer says assignment raises for a Rails 7.1+ `validate:` enum.** It says the value fails the model's enum validation. (#195)
+- **A Metal controller with `ActionController::Rendering` but not `Renderers::All` answers a rejected request with 422.** It sent `200 text/plain " "` and skipped the action; the gem now writes the JSON or problem body itself there. (#194)
+- **The concern's public methods were routable actions.** A `post "users/:action"` route answered `/users/enforce_params_contract` with 204 and `/users/permitted_params` with a 500; they are now `ActionNotFound` and no longer in `action_methods`. (#193)
+- **The exported schema no longer publishes the `default:` of a field with `transform:`.** `transform: ->(v) { v.to_i }, default: 25` on a `:string` exported `"default": 25` under `"type": "string"`, a default the schema itself refuses. The default is now left out, also for an array holding such a field, and `x-permittable-transformed` still marks the transformed field itself. (#192)
+- **The unknown-type error for a field now names `json` among the supported types.** `optional :t, :time` listed only the scalar types, though `:json` is accepted. (#192)
+- **A translation's `%%` escape is left as written, so `"%%{param} %{param}"` gives `"%%{param} age"`.** It was `"%age"`, because the `%` of `%%` was read as the start of `%{param}`. (#191)
 
 ## 0.17.0 (2026-11-22)
 <!-- title: rootless contracts refuse router keys, stricter strings and integer enums, and GET contracts exported as query parameters -->
