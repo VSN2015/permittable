@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Fixed
+- **An array of hashes reads an empty `{}` as `[]`.** Strong params permits that `fields_for` shape, but the field answered `invalid_type`; `length:` and `required` now treat it as an empty array. (#197)
+- **The multipart OpenAPI export accepts a negative index (`items[-1][x]`).** The runtime reads it, as strong params does, but the pattern allowed only digits. (#197)
 - **A `root:` contract whose root is the wrapper key no longer accepts a non-object JSON body.** With Rails' default `wrap_parameters`, `[{"name":"x"}]`, `"x"`, `5` or `null` was a 200 with nothing permitted (or a 422 for an `unknown` `_json`); it is now the 400 `user` missing a request without the wrapper gets. (#196)
 - **`check_column_types` refuses `:date` over a `time` column or an `attribute :x, :time` with no column.** Every value was cast to `NULL` and stored as nothing, so `optional :opens_at, :date` now raises `ArgumentError` at class load. Declare it `:datetime` (keeps the time of day) or migrate the column. (#195)
 - **The enum `in:` refusal no longer says assignment raises for a Rails 7.1+ `validate:` enum.** It says the value fails the model's enum validation. (#195)
