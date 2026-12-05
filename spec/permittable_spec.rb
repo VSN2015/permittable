@@ -5396,8 +5396,8 @@ RSpec.describe Permittable do
         end
 
         it "allows numeric and boolean to mix, which legacy schemas genuinely do" do
-          # A boolean stored as an integer 0/1 is a real pattern, and AR casts
-          # cleanly between the numeric types.
+          # A boolean stored as an integer 0/1 is a real pattern; the guard
+          # treats the numeric types as one family.
           expect(&declaring(typed) { optional :active, :integer }).not_to raise_error
           expect(&declaring(typed) { optional :count, :decimal }).not_to raise_error
           expect(&declaring(typed) { optional :price, :float }).not_to raise_error

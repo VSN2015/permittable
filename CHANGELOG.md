@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+### Changed
+- **The guide now says what `check_column_types` does not catch and which messages `violate!` uses.** The numeric group lets a `:float` over an integer column truncate `"2.9"` to `2`, and `violate!` in `finalize` ignores the field's own `message:` Hash. Docs only. (#200)
 ### Fixed
 - **`permittable:generate` reads `params[:user].permit(...)`, `params.fetch(:user, {}).permit(...)` and safe-navigated calls such as `params&.require(:user)&.permit(...)` like `require(:user).permit(...)`.** They were not scanned, so the draft fell back to every column, `admin` included. (#199)
 - **`permittable:generate` leaves a TODO for `permit!`, a permit or `expect` call it cannot read (`params.dig(:user).permit(...)`), and a `fetch` default or `params[:user]&.permit(...)`.** The draft quotes an unreadable call and declares no field from it, instead of ignoring it silently. Its root still counts toward the draft's envelope. (#199)
