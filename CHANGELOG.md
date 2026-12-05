@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Fixed
+- **`check_column_types` refuses `:date` over a `time` column or an `attribute :x, :time` with no column.** Every value was cast to `NULL` and stored as nothing, so `optional :opens_at, :date` now raises `ArgumentError` at class load. Declare it `:datetime` (keeps the time of day) or migrate the column. (#195)
+- **The enum `in:` refusal no longer says assignment raises for a Rails 7.1+ `validate:` enum.** It says the value fails the model's enum validation. (#195)
 - **A Metal controller with `ActionController::Rendering` but not `Renderers::All` answers a rejected request with 422.** It sent `200 text/plain " "` and skipped the action; the gem now writes the JSON or problem body itself there. (#194)
 - **The concern's public methods were routable actions.** A `post "users/:action"` route answered `/users/enforce_params_contract` with 204 and `/users/permitted_params` with a 500; they are now `ActionNotFound` and no longer in `action_methods`. (#193)
 - **The exported schema no longer publishes the `default:` of a field with `transform:`.** `transform: ->(v) { v.to_i }, default: 25` on a `:string` exported `"default": 25` under `"type": "string"`, a default the schema itself refuses. The default is now left out, also for an array holding such a field, and `x-permittable-transformed` still marks the transformed field itself. (#192)
