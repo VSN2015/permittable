@@ -14,6 +14,7 @@ end
 
 require "active_record"
 require "permittable"
+require_relative "support/dynamic_segments"
 require_relative "support/fake_controller"
 require_relative "support/integration_harness"
 require_relative "support/tiny_json_schema"

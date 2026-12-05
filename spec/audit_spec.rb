@@ -1506,4 +1506,269 @@ RSpec.describe Permittable::Audit do
       end
     end
   end
+
+  # A route with an `:action` segment answers whatever action the client
+  # names. Rails fills the default `index` for the segment, so the route was
+  # audited as index alone ("action not found") while POST /accounts/update
+  # reached `update` with no contract and [strict] passed.
+  describe "a route with a dynamic :action segment", :dynamic_segments do
+    before do
+      # Real, named controllers: the expansion reads the class a route's
+      # `controller:` key names.
+      stub_const("DynAccountsController", Class.new(ActionController::Base) do
+        include Permittable
+
+        permit_params(:update) { required :name, :string }
+        def update = head(:ok)
+        def destroy = head(:ok)
+      end)
+      stub_const("DynPlainController", Class.new(ActionController::Base) do
+        def update = head(:ok)
+        def create = head(:ok)
+        def index = head(:ok)
+      end)
+    end
+
+    def audit(&draw)
+      route_set = ActionDispatch::Routing::RouteSet.new
+      route_set.draw(&draw)
+      routes = Permittable::OpenAPI.rails_routes(Struct.new(:routes).new(route_set))
+      described_class.entries(controllers: [DynAccountsController, DynPlainController], routes: routes, root: nil)
+    end
+
+    def rows(found)
+      found.map { |entry| [entry.controller, entry.action, entry.verb, entry.path] }
+    end
+
+    it "audits every action of the controller, each under its own path" do
+      found = audit { post "accounts/:action", controller: "dyn_accounts" }
+      expect(rows(found)).to contain_exactly(
+        ["dyn_accounts", "update", "post", "/accounts/update"],
+        ["dyn_accounts", "destroy", "post", "/accounts/destroy"]
+      )
+    end
+
+    it "reports each expanded action as covered, lazy or uncovered like an explicit route" do
+      found = audit { post "accounts/:action", controller: "dyn_accounts" }.to_h { |e| [e.action, e] }
+      expect(found["update"]).to be_lazy
+      expect(found["destroy"]).not_to be_covered
+      expect(described_class.summary(found.values)).to include(actions: 2, lazy: 1, uncovered_with_body: 1)
+    end
+
+    # `?` is not valid in an OpenAPI path template, and action_missing is a
+    # handler, not an action a client can name.
+    it "percent-encodes an action name in its path and leaves out action_missing" do
+      stub_const("DynOddController", Class.new(ActionController::Base) do
+        def admin? = head(:ok)
+        def action_missing(_name) = head(:ok)
+      end)
+      route_set = ActionDispatch::Routing::RouteSet.new
+      route_set.draw { post "odd/:action", controller: "dyn_odd" }
+      routes = Permittable::OpenAPI.rails_routes(Struct.new(:routes).new(route_set))
+      expect(routes.map { |r| [r[:action], r[:path]] }).to eq([["admin?", "/odd/admin%3F"]])
+    end
+
+    it "does not count the gem's own public methods as actions" do
+      found = audit { post "accounts/:action", controller: "dyn_accounts" }
+      expect(found.map(&:action)).not_to include("permitted_params", "render_invalid_parameters")
+    end
+
+    it "reaches the default action and every action through an optional segment" do
+      found = audit { post "plain(/:action)", controller: "dyn_plain" }
+      expect(rows(found)).to contain_exactly(
+        ["dyn_plain", "index", "post", "/plain"],
+        ["dyn_plain", "index", "post", "/plain/index"],
+        ["dyn_plain", "update", "post", "/plain/update"],
+        ["dyn_plain", "create", "post", "/plain/create"]
+      )
+    end
+
+    it "limits the expansion to what an action: constraint allows" do
+      found = audit { post "plain/:action", controller: "dyn_plain", action: /update|index/ }
+      expect(rows(found).map { |row| row[1] }).to contain_exactly("update", "index")
+    end
+
+    it "reaches no action when a constrained optional segment is left out" do
+      found = audit { post "plain(/:action)", controller: "dyn_plain", action: /update/ }
+      expect(rows(found)).to eq([["dyn_plain", "update", "post", "/plain/update"]])
+    end
+
+    it "leaves an action an earlier explicit route answers to that route" do
+      found = audit do
+        post "plain/update", to: "dyn_plain#create"
+        post "plain/:action", controller: "dyn_plain"
+      end
+      expect(rows(found)).to include(["dyn_plain", "create", "post", "/plain/update"])
+      expect(rows(found)).not_to include(["dyn_plain", "update", "post", "/plain/update"])
+    end
+
+    it "counts an uncovered body action reached only through the segment toward [strict]" do
+      found = audit { post "plain/:action", controller: "dyn_plain" }
+      expect(described_class.summary(found)[:uncovered_with_body]).to eq(3)
+    end
+
+    it "gives the export the literal paths, not an {action} template" do
+      route_set = ActionDispatch::Routing::RouteSet.new
+      route_set.draw { post "accounts/:action", controller: "dyn_accounts" }
+      doc = Permittable::OpenAPI.document(controllers: [DynAccountsController],
+                                          routes: Permittable::OpenAPI.rails_routes(Struct.new(:routes).new(route_set)))
+      expect(doc["paths"].keys).to eq(["/accounts/update"])
+      expect(doc["paths"]["/accounts/update"]).to have_key("post")
+    end
+  end
+
+  # A `:controller` segment reaches whichever controller the client names, so
+  # no row could be listed for it: the route was dropped, and a POST through
+  # it reached an action with no contract while [strict] passed.
+  describe "a route with a dynamic :controller segment", :dynamic_segments do
+    def dynamic_audit(ignore: [], &draw)
+      route_set = ActionDispatch::Routing::RouteSet.new
+      route_set.draw(&draw)
+      routes = Permittable::OpenAPI.rails_routes(Struct.new(:routes).new(route_set))
+      [routes, described_class.entries(controllers: [], routes: routes, ignore: ignore, root: nil)]
+    end
+
+    it "is a visible row that says it is not audited" do
+      _routes, found = dynamic_audit { match ":controller/:action/x", via: :post }
+      expect(found.map { |entry| [entry.verb, entry.path] }).to eq([["post", "/{controller}/{action}/x"]])
+      expect(described_class.format(found)).to include("dynamic :controller route — not audited, replace it with explicit routes")
+    end
+
+    it "counts a body verb toward the strict gap" do
+      _routes, found = dynamic_audit { match ":controller/:action/x", via: :post }
+      expect(described_class.summary(found)).to include(actions: 1, uncovered: 1, uncovered_with_body: 1)
+    end
+
+    it "lists a GET without counting it toward the strict gap" do
+      _routes, found = dynamic_audit { get ":controller/:action/x" }
+      expect(described_class.summary(found)).to include(actions: 1, uncovered: 1, uncovered_with_body: 0)
+    end
+
+    it "is left out of the counts by naming it in audit_ignore" do
+      _routes, found = dynamic_audit(ignore: [Permittable::UNAUDITED_KEYS[:controller]]) { post ":controller/x", action: "go" }
+      expect(described_class.summary(found)).to include(actions: 0, uncovered_with_body: 0)
+      expect(described_class.format(found)).to include("Ignored by Permittable.audit_ignore")
+    end
+
+    it "stays out of the OpenAPI export" do
+      routes, = dynamic_audit { post ":controller/:action/x" }
+      expect(Permittable::OpenAPI.document(controllers: [], routes: routes)["paths"]).to eq({})
+    end
+
+    it "leaves an explicit route beside it as it was" do
+      routes, = dynamic_audit do
+        post "pings", to: "pings#create"
+        post ":controller/:action/x"
+      end
+      expect(routes.map { |r| [r[:controller], r[:action], r[:path]] })
+        .to eq([["pings", "create", "/pings"], [nil, nil, "/{controller}/{action}/x"]])
+    end
+  end
+
+  # `to: Controller.action(:name)` and `mount Controller.action(:name)` carry
+  # no :controller or :action requirement, so the route was dropped: no row,
+  # [strict] passed over an uncovered POST, and a contract declared for the
+  # action was listed as stale although the route enforces it.
+  describe "a route to a controller action lambda" do
+    before do
+      stub_const("EpHooksController", Class.new(ActionController::Base) do
+        def receive = head(:ok)
+      end)
+      stub_const("EpGuardedController", Class.new(ActionController::Base) do
+        include Permittable
+
+        permit_params(:receive, enforce: true) { required :name, :string }
+        def receive = head(:ok)
+      end)
+      stub_const("EpWrappedController", Class.new(ActionController::Base) do
+        use Rack::Runtime
+        def receive = head(:ok)
+      end)
+    end
+
+    let(:controllers) { [EpHooksController, EpGuardedController, EpWrappedController] }
+
+    def descriptors(&draw)
+      route_set = ActionDispatch::Routing::RouteSet.new
+      route_set.draw(&draw)
+      Permittable::OpenAPI.rails_routes(Struct.new(:routes).new(route_set))
+    end
+
+    def audited(routes)
+      described_class.entries(controllers: controllers, routes: routes, root: nil)
+    end
+
+    it "is audited as the controller action it dispatches to" do
+      routes = descriptors { post "hook", to: EpHooksController.action(:receive) }
+      expect(routes.map { |r| r.slice(:controller, :action, :verb, :path) })
+        .to eq([{ controller: "ep_hooks", action: "receive", verb: "post", path: "/hook" }])
+      expect(described_class.summary(audited(routes))).to include(actions: 1, uncovered_with_body: 1)
+    end
+
+    it "is audited when mounted, once per verb" do
+      routes = descriptors { mount EpHooksController.action(:receive) => "/mhook" }
+      expect(audited(routes).map { |e| [e.verb, e.path] })
+        .to contain_exactly(%w[get /mhook], %w[post /mhook], %w[put /mhook], %w[patch /mhook], %w[delete /mhook])
+    end
+
+    it "is found through the controller's own middleware" do
+      routes = descriptors { post "wrapped", to: EpWrappedController.action(:receive) }
+      expect(routes.map { |r| [r[:controller], r[:action]] }).to eq([%w[ep_wrapped receive]])
+    end
+
+    it "is found through a middleware that keeps its inner app under another name" do
+      stub_const("InnerMw", Class.new do
+        def initialize(app) = @inner = app
+        def call(env) = @inner.call(env)
+      end)
+      stub_const("EpInnerController", Class.new(ActionController::Base) do
+        use InnerMw
+        def receive = head(:ok)
+      end)
+      routes = descriptors { post "h", to: EpInnerController.action(:receive) }
+      expect(routes.map { |r| [r[:controller], r[:action]] }).to eq([%w[ep_inner receive]])
+    end
+
+    it "skips a Rack app whose `app` method takes an argument or raises, as it always did" do
+      weird = Class.new do
+        def app(_arg) = raise("boom")
+        def call(_env) = [200, {}, []]
+      end.new
+      expect(descriptors { post "w", to: weird }).to eq([])
+    end
+
+    it "reports a contract on its action as covered, not stale" do
+      routes = descriptors { post "guarded", to: EpGuardedController.action(:receive) }
+      found = audited(routes)
+      expect(found.map(&:covered?)).to eq([true])
+      expect(described_class.stale(controllers: controllers, routes: routes)).to eq({})
+    end
+
+    it "reports the contract on its action as stale only when no route reaches it" do
+      expect(described_class.stale(controllers: controllers, routes: [])).to eq("ep_guarded" => ["receive"])
+    end
+
+    it "is exported like an explicit route" do
+      routes = descriptors { post "guarded", to: EpGuardedController.action(:receive) }
+      doc = Permittable::OpenAPI.document(controllers: [EpGuardedController], routes: routes)
+      expect(doc["paths"]["/guarded"]).to have_key("post")
+    end
+
+    it "leaves a lambda of the app's own, and any other Rack app, out" do
+      routes = descriptors do
+        post "plain", to: ->(_env) { [200, {}, []] }
+        mount ->(_env) { [200, {}, []] } => "/rack", as: :rack
+      end
+      expect(routes).to eq([])
+    end
+
+    it "lists a controller lambda it cannot read back as an unaudited row" do
+      anonymous = Class.new(ActionController::Base) { def receive = head(:ok) }
+      routes = descriptors { post "anon", to: anonymous.action(:receive) }
+      found = audited(routes)
+      expect(found.map { |e| [e.controller, e.path, e.unaudited] }).to eq([["(endpoint)", "/anon", :endpoint]])
+      expect(described_class.format(found)).to include("endpoint route — not audited")
+      expect(described_class.summary(found)).to include(uncovered_with_body: 1)
+    end
+  end
 end

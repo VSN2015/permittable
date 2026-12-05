@@ -234,6 +234,10 @@ module Permittable
   # it (lowercase, `/`-separated — "active_storage/direct_uploads"),
   # optionally followed by "#action".
   AUDIT_IGNORE_ENTRY = %r{\A[a-z0-9_]+(?:/[a-z0-9_]+)*(?:#\w+)?\z}
+  # The keys the audit lists the routes it cannot read per action under (see
+  # Audit.unaudited_entries). audit_ignore accepts exactly these as well, so
+  # an app can accept the risk of such a route.
+  UNAUDITED_KEYS = { controller: "(dynamic :controller)", endpoint: "(endpoint)" }.freeze
   # Rails merges routing bookkeeping into params; a top-level (root: false)
   # unknown-keys check must not flag them.
   ROUTING_KEYS = %w[controller action format].freeze
@@ -658,7 +662,7 @@ module Permittable
     # "active_storage/direct_uploads", the same derivation Rails's own
     # controller_path makes.
     def audit_ignore_entry(entry)
-      return entry.dup.freeze if entry.is_a?(String) && AUDIT_IGNORE_ENTRY.match?(entry)
+      return entry.dup.freeze if entry.is_a?(String) && (AUDIT_IGNORE_ENTRY.match?(entry) || UNAUDITED_KEYS.value?(entry))
 
       meant = entry.controller_path if entry.is_a?(Class) && entry.respond_to?(:controller_path)
       meant ||= entry.underscore.delete_suffix("_controller") if entry.is_a?(String) && entry.match?(/\A[A-Z]\w*(::[A-Z]\w*)*\z/)

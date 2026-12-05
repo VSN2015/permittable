@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Fixed
+- **`permittable:audit` lists the actions a dynamic `:action` route reaches.** `post "accounts/:action"` was audited as `index` alone, so `POST /accounts/update` ran with no contract and `[strict]` passed. Each action of the controller is now its own row (`/accounts/update`), and the OpenAPI export uses those paths. (#202)
+- **A dynamic `:controller` route is a visible row that fails `[strict]` on a body verb.** `match ":controller/:action/x", via: :post` had no row at all. Apps with such a legacy route will now fail `[strict]`: replace it with explicit routes, or name `"(dynamic :controller)"` in `Permittable.audit_ignore`. (#202)
+- **A route to `Controller.action(:name)` is audited as that action.** `post "hook", to: HooksController.action(:receive)` and `mount` of it had no row, and a contract on `receive` was reported stale while the route enforced it. (#202)
 - **`permittable:openapi`, `:generate` and `:audit` now load every engine's controllers on Rails 6.1 with the classic autoloader.** They eager-loaded the app alone, so an in-app or mounted engine's contracts were missing from the export and its controllers got no drafts; they now eager-load like Rails' boot does. (#201)
 ### Changed
 - **The guide now says what `check_column_types` does not catch and which messages `violate!` uses.** The numeric group lets a `:float` over an integer column truncate `"2.9"` to `2`, and `violate!` in `finalize` ignores the field's own `message:` Hash. Docs only. (#200)

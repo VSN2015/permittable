@@ -1,3 +1,4 @@
+require "erb"
 require "permittable/version"
 require "permittable/json_schema"
 
@@ -443,7 +444,8 @@ module Permittable
       paths = {}
       unrouted = {}
       slots = []
-      routes, shadows = collapse_shapes(routes)
+      # An unaudited route (see route_target) names no operation.
+      routes, shadows = collapse_shapes(routes&.reject { |route| route[:unaudited] })
       targets = route_targets(routes)
       # A class listed twice would find every slot its first pass claimed and
       # land under x-permittable-controllers, colliding with itself there.
@@ -1064,7 +1066,8 @@ module Permittable
           next verbs.empty? ? found : found.select { |descriptor| verbs.include?(descriptor[:verb]) }
         end
         verb = route.verb.to_s
-        next [] if requirements[:controller].nil? || requirements[:action].nil?
+        controller, route_action, unaudited = route_target(route)
+        next [] if controller.nil? && unaudited.nil?
 
         # `match ..., via: :all` leaves the verb EMPTY rather than listing
         # them, and skipping it hid an action that takes POST bodies from the
@@ -1081,14 +1084,125 @@ module Permittable
         # variant by variant: drop_shadowed takes the first descriptor it
         # sees for a path and verb as the route Rails dispatches it to.
         verb.split("|").flat_map do |single|
-          variants.map do |path, shadows|
-            descriptor = { controller: requirements[:controller], action: requirements[:action],
-                           verb: single.downcase, path: path, route: id, unconditional: unconditional }
-            descriptor = descriptor.merge(defaults: defaults) unless defaults.empty?
-            shadows.empty? ? descriptor : descriptor.merge(shadows: shadows)
+          variants.flat_map do |path, shadows|
+            route_actions(route, path, controller, route_action).map do |action, action_path|
+              descriptor = { controller: controller, action: action,
+                             verb: single.downcase, path: action_path, route: id, unconditional: unconditional }
+              descriptor = descriptor.merge(defaults: defaults) unless defaults.empty?
+              descriptor = descriptor.merge(unaudited: unaudited) if unaudited
+              shadows.empty? ? descriptor : descriptor.merge(shadows: shadows)
+            end
           end
         end
       end
+    end
+
+    # [controller key, action, unaudited] for a route, or nil when it is no
+    # controller route (a Rack app such as Sidekiq::Web, or a lambda of the
+    # app's own: skipped, as documented). `unaudited` is why a route that
+    # does reach a controller cannot be listed per action, so the audit
+    # reports it as a row of its own (Audit.unaudited_entries) and the
+    # export leaves it out:
+    # - :controller, for a `:controller` segment (`match ":controller/:action"`),
+    #   whose requirement is a Regexp that names no controller;
+    # - :endpoint, for a `Metal.action` lambda whose controller and action
+    #   cannot be read back (see action_endpoint).
+    def route_target(route)
+      requirements = route.requirements
+      controller = requirements[:controller]
+      # Rails 6.1 drops the glob default from `requirements`, leaving nil, so
+      # the segment itself is asked too.
+      segment = route.path.respond_to?(:names) && route.path.names.include?("controller")
+      return [nil, nil, :controller] if segment || !(controller.nil? || controller.is_a?(String))
+      return (requirements[:action].nil? ? nil : [controller, requirements[:action], nil]) if controller
+
+      action_endpoint(route)
+    end
+
+    # What `post "hook", to: HooksController.action(:receive)` (or a `mount`
+    # of it) reaches. Rails gives such a route no :controller or :action
+    # requirement; its endpoint is the lambda Metal.action builds (possibly
+    # inside the controller's own middleware), which closes over the
+    # controller class (its receiver) and the action's `name`. The lambda is
+    # told apart from any other Proc by where it was defined, so a lambda of
+    # the app's own stays skipped. The same on Rails 6.1 and 8.1. A lambda
+    # from Metal that cannot be read back is [nil, nil, :endpoint]; nil is
+    # any other endpoint.
+    def action_endpoint(route)
+      lambda = metal_lambda(route.app) if route.respond_to?(:app)
+      return unless lambda
+
+      begin
+        owner = lambda.binding.receiver
+        key = owner.controller_path if owner.is_a?(Class) && owner.respond_to?(:controller_path)
+        name = lambda.binding.local_variable_get(:name)
+        key.is_a?(String) && !key.empty? && name.respond_to?(:to_sym) ? [key, name.to_s, nil] : [nil, nil, :endpoint]
+      rescue StandardError
+        [nil, nil, :endpoint]
+      end
+    end
+
+    # The Proc Metal.action built, found among the instance variables of an
+    # endpoint and of what it holds: Rails's Constraints wrapper holds it as
+    # `@app`, and a controller middleware holds it under any name it likes.
+    # Only instance variables are read, never a method of the endpoint, and
+    # the search is bounded, so an unrelated Rack app costs a few reads and
+    # is never called. Anything that goes wrong is no such Proc.
+    def metal_lambda(endpoint)
+      seen = {}.compare_by_identity
+      queue = [endpoint]
+      64.times do
+        node = queue.shift or return nil
+        next if node.is_a?(Module) || seen[node]
+
+        seen[node] = true
+        return node if node.is_a?(Proc) && node.source_location&.first.to_s.end_with?("action_controller/metal.rb")
+
+        queue.concat(node.instance_variables.map { |name| node.instance_variable_get(name) }) unless node.is_a?(Proc)
+      end
+      nil
+    rescue StandardError
+      nil
+    end
+
+    # [[action, path], ...] that one variant of a route reaches. Usually the
+    # route's own action. A path with an `:action` segment (`post
+    # "accounts/:action"`, `post "plain(/:action)"`) is every action its
+    # controller has that the segment can take: the ones the `action:`
+    # constraint allows, each with its name put in the path (Rails fills the
+    # default `index` for the segment, which is not what a request for
+    # /accounts/update reaches). A variant that leaves an optional segment
+    # out reaches the route's default action. shortcut: the controller's
+    # `action_methods` is the list, so an action reached only through
+    # `action_missing` or an implicit template is not expanded; use explicit
+    # routes for those.
+    def route_actions(route, path, controller, action)
+      # No controller (an unaudited route), or an endpoint route, whose
+      # lambda takes no `:action` from the path.
+      return [[action, path]] if controller.nil? || !route.requirements[:controller].is_a?(String)
+
+      unless path.include?("{action}")
+        action = route.defaults[:action] if action.is_a?(Regexp) && route.respond_to?(:defaults)
+        return action.nil? || action.is_a?(Regexp) ? [] : [[action, path]]
+      end
+
+      # The concern's own public methods (permitted_params, ...) are hooks,
+      # not actions the app wrote, and action_missing is a handler rather
+      # than an action a client can name, so both are left out. A name goes
+      # into the path percent-encoded (`admin?` is not valid in a template).
+      listed = routed_controller(controller)&.action_methods.to_a -
+               Permittable.public_instance_methods.map(&:to_s) - ["action_missing"]
+      allowed = route.path.requirements[:action] if route.path.respond_to?(:requirements)
+      listed.select { |name| allowed.nil? || name.match?(/\A(?:#{allowed})\z/) }
+            .map { |name| [name, path.sub("{action}") { ERB::Util.url_encode(name) }] }
+    end
+
+    # The controller class a route's `controller:` key names, or nil.
+    def routed_controller(key)
+      return unless key.is_a?(String)
+
+      found = ActiveSupport::Inflector.safe_constantize("#{ActiveSupport::Inflector.camelize(key)}Controller")
+      found if found.is_a?(Class) && found.respond_to?(:action_methods)
     end
 
     # The names a route fills from its `defaults:` (`scope`, `resources` and

@@ -68,7 +68,7 @@ module Permittable
     # path came from (nil for a hand-built descriptor, which is then its own
     # route); see `summary`. `ignored` is why the entry is left out of the
     # counts — a key of IGNORE_REASONS — or nil when it is audited.
-    Entry = Struct.new(:controller, :action, :verb, :path, :rule, :missing_action, :route, :ignored, :inert,
+    Entry = Struct.new(:controller, :action, :verb, :path, :rule, :missing_action, :route, :ignored, :inert, :unaudited,
                        keyword_init: true) do
       def covered?
         !rule.nil?
@@ -122,8 +122,31 @@ module Permittable
     # as `mode` does.
     def entries(controllers:, routes:, ignore: Permittable.audit_ignore, root: app_root)
       routes = routes.to_a
-      controllers.flat_map { |controller| controller_entries(controller, routes, ignore: ignore, root: root) }
-                 .sort_by { |entry| [entry.controller, entry.path, entry.verb.to_s] }
+      (controllers.flat_map { |controller| controller_entries(controller, routes, ignore: ignore, root: root) } +
+        unaudited_entries(routes, ignore))
+        .sort_by { |entry| [entry.controller, entry.path, entry.verb.to_s] }
+    end
+
+    # What a route the audit cannot list per action is listed under is
+    # Permittable::UNAUDITED_KEYS (a key of the descriptor's `unaudited:`):
+    # what Permittable.audit_ignore names to leave it out.
+    #
+    # What such a row says in place of "no contract".
+    UNAUDITED_NOTES = {
+      controller: "dynamic :controller route — not audited, replace it with explicit routes",
+      endpoint: "endpoint route — not audited, replace it with a `controller#action` route"
+    }.freeze
+
+    # A route with a `:controller` segment reaches whichever controller the
+    # client names, so its actions cannot be listed (see OpenAPI.route_target).
+    # It is a row of its own, and an uncovered one: a body verb on it fails
+    # [strict], since the audit cannot say what it reaches.
+    def unaudited_entries(routes, ignore)
+      routes.select { |route| route[:unaudited] }.map do |route|
+        key = UNAUDITED_KEYS.fetch(route[:unaudited])
+        Entry.new(controller: key, action: "*", verb: route[:verb], path: route[:path], route: route[:route],
+                  ignored: configured_ignore(key, nil, ignore), unaudited: route[:unaudited])
+      end
     end
 
     # The app's own choice outranks the default: a controller that is both
@@ -548,6 +571,7 @@ module Permittable
     # unvalidated input, not just a gap in the table). A route to an action
     # the controller does not define says that instead of claiming a body.
     def status(entry)
+      return [UNAUDITED_NOTES.fetch(entry.unaudited), ("ACCEPTS A BODY" if entry.body?)].compact.join(" — ") if entry.unaudited
       return ["no contract", uncovered_note(entry)].compact.join(" — ") unless entry.covered?
 
       parts = [entry.lazy? ? lazy_label(entry) : entry.mode.to_s]
