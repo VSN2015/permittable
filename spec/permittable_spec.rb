@@ -85,6 +85,13 @@ RSpec.describe Permittable do
         .to raise_error(ArgumentError, /unknown type :money.*supported: string, integer/)
     end
 
+    it "names json among the supported types of an unknown field type, but not for an array's of:" do
+      expect { permittable_class { permit_params(:create) { optional :t, :time } } }
+        .to raise_error(ArgumentError, /unknown type :time.*supported: .*file, json\)/)
+      expect { permittable_class { permit_params(:create) { array :t, of: :time } } }
+        .to raise_error(ArgumentError) { |e| expect(e.message).not_to include("json") }
+    end
+
     it "rejects required + default (default implies optional)" do
       expect { permittable_class { permit_params(:create) { required :a, :string, default: "x" } } }
         .to raise_error(ArgumentError, /required and cannot have a :default/)
@@ -3634,10 +3641,19 @@ RSpec.describe Permittable do
     end
 
     it "still refuses any other Hash, as strong params would not read it as records either" do
-      [{ "city" => "Paris" }, { "0" => "Paris" }, { "a" => { "city" => "Paris" } }, {}].each do |value|
+      [{ "city" => "Paris" }, { "0" => "Paris" }, { "a" => { "city" => "Paris" } }].each do |value|
         expect(violations_for({ user: { name: "Jo", addresses_attributes: value } }, &decl).details)
           .to eq([{ param: "user.addresses_attributes", code: "invalid_type" }]), "for #{value.inspect}"
       end
+    end
+
+    it "reads an empty Hash as the empty array, which strong params also permits" do
+      expect(permit({ user: { name: "Jo", addresses_attributes: {} } }) do
+        permit_params(:create, root: :user) { array(:addresses_attributes) { required :city, :string } }
+      end[:addresses_attributes]).to eq([])
+      # length: sees it as [] too
+      expect(violations_for({ user: { name: "Jo", addresses_attributes: {} } }, &decl).details)
+        .to eq([{ param: "user.addresses_attributes", code: "length" }])
     end
 
     it "leaves a scalar array alone: an index-keyed Hash of scalars is not fields_for's shape" do
@@ -5070,6 +5086,16 @@ RSpec.describe Permittable do
         expect(body["permitted"]).to eq("name" => "x", "tags" => { "0" => { "label" => "a" } })
       end
 
+      it "keeps an empty fields_for Hash, as strong params permits it" do
+        body = monitored_permitted({ user: { name: "x", tags: {} } }) do
+          required :name, :integer
+          array :tags do
+            optional :label, :string
+          end
+        end
+        expect(body["permitted"]).to eq("name" => "x", "tags" => {})
+      end
+
       it "drops a Hash sent to a scalar field, and an array of hashes sent to a scalar array" do
         body = monitored_permitted({ user: { name: { admin: true }, ids: [{ admin: true }], ok: "x", n: "bad" } }) do
           required :name, :integer
@@ -5302,6 +5328,7 @@ RSpec.describe Permittable do
             t.boolean  :active
             t.datetime :starts_at
             t.date     :on
+            t.time     :opens_at
             t.json     :payload
             t.binary   :blob
             t.integer  :status
@@ -5338,6 +5365,23 @@ RSpec.describe Permittable do
         it "catches the drift that matters: a column retyped out from under a contract" do
           expect(&declaring(typed) { required :starts_at, :string }).to raise_error(ArgumentError, /:string but the column is :datetime/)
           expect(&declaring(typed) { required :count, :datetime }).to raise_error(ArgumentError, /:datetime but the column is :integer/)
+        end
+
+        # A time column has no date part: a :date value is cast and stored as NULL.
+        it "refuses :date over a time column or attribute, which would store every value as NULL" do
+          expect(&declaring(typed) { optional :opens_at, :date })
+            .to raise_error(ArgumentError, /'opens_at' is declared :date but the column is :time/)
+          api = Class.new(TestModel) do
+            self.table_name = "typed_things"
+            attribute :closes_at, :time
+          end
+          expect(&declaring(api) { optional :closes_at, :date })
+            .to raise_error(ArgumentError, /'closes_at' is declared :date but the attribute is :time/)
+        end
+
+        it "still accepts :datetime over a time column, which keeps the time of day, and :date over a datetime column" do
+          expect(&declaring(typed) { optional :opens_at, :datetime }).not_to raise_error
+          expect(&declaring(typed) { optional :starts_at, :date }).not_to raise_error
         end
 
         it "accepts every declaration that matches" do
@@ -5458,6 +5502,21 @@ RSpec.describe Permittable do
               expect(e.message).to match(/'status' is an enum on EnumThing/)
               expect(e.message).to include("in: EnumThing.statuses.keys")
               expect(e.message).not_to match(/virtual: true/)
+            end
+          end
+
+          it "says a model-level validate: enum fails validation instead of raising, and a plain one raises" do
+            expect(&declaring(enum_model) { optional :status, :string }).to raise_error(ArgumentError, /and then raise on assignment\./)
+            skip "enum validate: needs Rails 7.1" if ActiveRecord.version < Gem::Version.new("7.1")
+
+            validated = stub_const("ValidatedEnumThing", Class.new(TestModel) do
+              self.table_name = "typed_things"
+              enum :tier, { free: "f", pro: "p" }, validate: { allow_nil: true }
+            end)
+            expect(&declaring(validated) { optional :tier, :string }).to raise_error(ArgumentError) do |e|
+              expect(e.message).to include("and then fail the model's enum validation.")
+              expect(e.message).not_to include("raise on assignment")
+              expect(e.message).to include("in: ValidatedEnumThing.tiers.keys")
             end
           end
 
@@ -5696,6 +5755,8 @@ RSpec.describe Permittable do
             stub_const("PhaseThing", on_alias)
             expect(&declaring(on_alias) { optional :phase, :string })
               .to raise_error(ArgumentError, /'phase' is an enum on PhaseThing.*in: PhaseThing\.phases\.keys/m)
+            # The EnumType sits under the alias's target on Rails 7+; a plain enum still raises on assignment.
+            expect(&declaring(on_alias) { optional :phase, :string }).to raise_error(ArgumentError, /then raise on assignment\./)
             expect(&declaring(on_alias) { optional :phase, :string, in: %w[pending shipped] }).not_to raise_error
           end
 
@@ -6128,6 +6189,8 @@ RSpec.describe Permittable do
     # InvalidParameters. They are now registered at the first `permit_params`.
     describe "on a bare ActionController::Metal controller, whatever the include order" do
       # `order` lists the modules to include; :permittable marks where.
+      # `rendering: :no_renderers` includes Rendering but not Renderers::All;
+      # `:xml_only` adds Renderers with `use_renderers :xml` and no :json.
       def build_metal(order, rendering: true, &body)
         modules = { callbacks: AbstractController::Callbacks, rescue: ActionController::Rescue,
                     permittable: Permittable }
@@ -6135,10 +6198,12 @@ RSpec.describe Permittable do
           # One at a time, in Rails' own order: `include a, b` puts a in front.
           stack = [ActionController::Head, ActionController::StrongParameters]
           if rendering
-            stack = [AbstractController::Rendering, ActionController::Rendering,
-                     ActionController::Renderers::All] + stack
+            renderers = { no_renderers: [], xml_only: [ActionController::Renderers] }
+                        .fetch(rendering, [ActionController::Renderers::All])
+            stack = [AbstractController::Rendering, ActionController::Rendering, *renderers] + stack
           end
           stack.each { |mod| klass.include mod }
+          klass.use_renderers :xml if rendering == :xml_only
           klass.define_singleton_method(:controller_path) { "metal_order" }
           order.each { |name| klass.include modules.fetch(name) }
           klass.class_eval(&body) if body
@@ -6381,6 +6446,45 @@ RSpec.describe Permittable do
             expect(status).to eq(422)
             expect(type).to start_with("application/problem+json")
             expect(JSON.parse(body)).to include("title" => "Invalid parameters", "status" => 422)
+          end
+
+          # ActionController::Rendering defines `render`, but without
+          # Renderers::All it has no :json renderer: `render json:` answered
+          # 200 text/plain " " and the rejected request looked like a success.
+          { envelope: "application/json", problem: "application/problem+json" }.each do |format, media|
+            %i[no_renderers xml_only].each do |rendering|
+              it "answers 422 under error_format :#{format} with Rendering and #{rendering} but no :json" do
+                Permittable.error_format = format
+                controller = build_metal(order, rendering: rendering) do
+                  permit_params(:create, root: :user, enforce: true) { required :name, :string }
+                  def create = head(:accepted)
+                end
+                status, type, body = dispatch_create(controller, json: { user: { nme: "x" } })
+                expect(status).to eq(422)
+                expect(type).to start_with(media)
+                expect(JSON.parse(body)).to include(format == :problem ? { "status" => 422 } : { "success" => false })
+              end
+            end
+          end
+
+          # A `render` the host wrote answers for itself, whatever renderers
+          # the controller has: the gem must not bypass it.
+          it "keeps calling a host-written render when there is no :json renderer" do
+            controller = build_metal(order, rendering: :no_renderers) do
+              permit_params(:create, root: :user, enforce: true) { required :name, :string }
+              def create = head(:accepted)
+
+              def render(json:, status:, content_type: nil)
+                headers["X-Host-Render"] = "1"
+                self.status = status
+                self.content_type = content_type
+                self.response_body = [json.to_json]
+              end
+            end
+            result = IntegrationHarness.dispatch(controller, :create, method: "POST", json: { user: { nme: "x" } })
+            expect(result.status).to eq(422)
+            expect(result.header("X-Host-Render")).to eq("1")
+            expect(JSON.parse(result.body)).to include("success" => false)
           end
 
           it "delegates to a private render_error defined below permit_params" do
@@ -7027,10 +7131,53 @@ RSpec.describe Permittable do
         expect(metal.action_methods).not_to include("process")
       end
 
+      describe "the concern's public methods" do
+        let(:gem_methods) { Permittable.public_instance_methods(false).map(&:to_s) }
+        let(:api) { Class.new(ActionController::API) { include Permittable } }
+
+        it "are never actions, on Base, API and Metal controllers and their subclasses" do
+          metal = Class.new(ActionController::Metal) { include Permittable }
+          base = build_rootless_controller { optional :name, :string }
+          expect(gem_methods).to include("permitted_params", "enforce_params_contract")
+
+          [base, Class.new(base), api, Class.new(api), metal, Class.new(metal)].each do |klass|
+            expect(klass.action_methods.map(&:to_s) & gem_methods).to eq([])
+          end
+        end
+
+        it "are not dispatched by a route naming them" do
+          controller = build_rootless_controller { optional :name, :string }
+
+          %i[enforce_params_contract permitted_params permittable_violations render_invalid_parameters].each do |action|
+            expect { IntegrationHarness.dispatch(controller, action, method: "POST", params: { name: "x" }) }
+              .to raise_error(AbstractController::ActionNotFound)
+          end
+        end
+
+        it "keep the host's own actions, and the memo clears when one is added" do
+          controller = build_rootless_controller { optional :name, :string }
+          expect(controller.action_methods).to include("create", "update")
+
+          controller.define_method(:later) { head :ok }
+          expect(controller.action_methods).to include("later")
+          expect(controller.action_methods.map(&:to_s) & gem_methods).to eq([])
+        end
+
+        it "can still be skipped and called by the host" do
+          controller = build_rootless_controller { optional :name, :string }
+          skipping = Class.new(controller) { skip_before_action :enforce_params_contract }
+
+          expect(controller.public_method_defined?(:permitted_params)).to be(true)
+          result = IntegrationHarness.dispatch(skipping, :create, method: "POST", params: { name: "x" })
+          expect(result.status).to eq(200)
+        end
+      end
+
       # The probe is a content-type lookup and a params read, and only a
-      # contract that reads its input without the copy acts on its answer.
-      # ParamsWrapper asks `_wrapper_enabled?` once itself, on every request,
-      # so any second ask is the probe's.
+      # contract that reads its input without the copy, or is rooted at the
+      # wrapper key (a non-object body must not pass as its root), acts on
+      # its answer. ParamsWrapper asks `_wrapper_enabled?` once itself, on
+      # every request, so any second ask is the probe's.
       describe "probing the request for the wrapper's copy" do
         def dispatch_counting_probes(controller, action, **request)
           instance = controller.new
@@ -7048,7 +7195,7 @@ RSpec.describe Permittable do
             include Permittable
 
             wrap_parameters :user, format: [:json]
-            permit_params(:create, root: :user, unknown: :error) { required :name, :string }
+            permit_params(:create, root: :account, unknown: :error) { required :name, :string }
             permit_params(:update, unknown: :ignore) { optional :name, :string }
 
             def create
@@ -7059,7 +7206,7 @@ RSpec.describe Permittable do
               render json: permitted_params
             end
           end
-          result, asked = dispatch_counting_probes(controller, :create, method: "POST", json: { name: "Jo" })
+          result, asked = dispatch_counting_probes(controller, :create, method: "POST", json: { account: { name: "Jo" } })
           expect(result.status).to eq(200)
           expect(asked).to eq(1)
 
@@ -7067,6 +7214,22 @@ RSpec.describe Permittable do
           expect(result.status).to eq(200)
           expect(JSON.parse(result.body)).to eq("name" => "Jo")
           expect(asked).to eq(1)
+        end
+
+        it "runs for a root: contract at the wrapper key, where a non-object body must not pass as the root" do
+          controller = IntegrationHarness.build_controller do
+            include Permittable
+
+            wrap_parameters :user, format: [:json]
+            permit_params(:create, root: :user, unknown: :error) { required :name, :string }
+
+            def create
+              render json: permitted_params
+            end
+          end
+          result, asked = dispatch_counting_probes(controller, :create, method: "POST", json: { user: { name: "Jo" } })
+          expect(result.status).to eq(200)
+          expect(asked).to eq(2)
         end
 
         # An unconfigured wrapper has no formats and so never wraps, and its
@@ -7120,6 +7283,129 @@ RSpec.describe Permittable do
           expect(result.status).to eq(200)
           expect(JSON.parse(result.body)).to eq("name" => "Jo")
           expect(asked).to eq(2)
+        end
+      end
+    end
+
+    # With Rails' default `wrap_parameters format: [:json]`, ParamsWrapper copies
+    # a non-object JSON body under the wrapper key (`user: {}` with a model,
+    # `user: {_json: ..}` without). A `root: :user` contract took that copy for
+    # the client's envelope: a silent 200 with nothing permitted (or a 422 for
+    # an `unknown` `_json` the client never sent), where the same request
+    # without the wrapper is a 400 `user` missing.
+    describe "a root: contract whose root is the wrapper key, sent a JSON body that is not an object" do
+      before do
+        ActiveRecord::Schema.define do
+          create_table(:wrap_root_users) do |t|
+            t.string :name
+            t.integer :age
+          end
+        end
+      end
+
+      after { ActiveRecord::Base.connection.drop_table(:wrap_root_users, if_exists: true) }
+
+      def build_wrapped_controller(base, model:, wrapped: true, **rule)
+        stub_const("User", Class.new(ActiveRecord::Base) { self.table_name = "wrap_root_users" }) if model
+        controller = Class.new(base) do
+          include Permittable
+
+          def self.controller_path
+            "users"
+          end
+
+          wrap_parameters format: [:json] if wrapped
+          permit_params(:update, root: :user, **rule) do
+            optional :name, :string
+            optional :age, :integer
+          end
+
+          def update
+            render json: { permitted: permitted_params, violations: permittable_violations }
+          end
+        end
+        stub_const("UsersController", controller)
+      end
+
+      [ActionController::Base, ActionController::API].each do |base|
+        [true, false].each do |model|
+          context "on #{base} #{model ? 'with' : 'without'} a model" do
+            ['[{"name":"x"}]', '"x"', "5", "null"].each do |body|
+              it "answers #{body} as the missing envelope it is in enforce mode, as without the wrapper" do
+                controller = build_wrapped_controller(base, model: model, unknown: :error, enforce: true)
+                result = IntegrationHarness.dispatch(controller, :update, method: "PATCH", raw_json: body)
+                expect(result.status).to eq(400), result.body
+                expect(JSON.parse(result.body)["error"]["details"]).to eq([{ "param" => "user", "code" => "missing" }])
+
+                bare = build_wrapped_controller(base, model: model, wrapped: false, unknown: :error, enforce: true)
+                expect(IntegrationHarness.dispatch(bare, :update, method: "PATCH", raw_json: body).body).to eq(result.body)
+              end
+
+              it "records #{body} as a violation in monitor mode, and refuses it under unknown: :ignore" do
+                monitored = build_wrapped_controller(base, model: model, unknown: :error, mode: :monitor)
+                result = IntegrationHarness.dispatch(monitored, :update, method: "PATCH", raw_json: body)
+                expect(result.status).to eq(200)
+                expect(JSON.parse(result.body)["violations"]).to eq([{ "param" => "user", "code" => "missing" }])
+
+                ignoring = build_wrapped_controller(base, model: model, unknown: :ignore, enforce: true)
+                expect(IntegrationHarness.dispatch(ignoring, :update, method: "PATCH", raw_json: body).status).to eq(400)
+              end
+            end
+
+            # A query string or a path parameter lands in `params` beside `_json`,
+            # but it is not part of the body: the body is still no object.
+            it "answers a non-object body as missing with a query string or path parameter beside it" do
+              controller = build_wrapped_controller(base, model: model, unknown: :error, enforce: true)
+              [{ query: "locale=en" }, { path_params: { id: "1" } }, { query: "locale=en", path_params: { id: "1" } }].each do |extra|
+                result = IntegrationHarness.dispatch(controller, :update, method: "PATCH", raw_json: "5", **extra)
+                expect(result.status).to eq(400), "for #{extra}: #{result.body}"
+                expect(JSON.parse(result.body)["error"]["details"]).to eq([{ "param" => "user", "code" => "missing" }])
+              end
+            end
+
+            it "answers under error_format :problem with the problem document" do
+              Permittable.error_format = :problem
+              controller = build_wrapped_controller(base, model: model, unknown: :error, enforce: true)
+              result = IntegrationHarness.dispatch(controller, :update, method: "PATCH", raw_json: "5")
+              expect(result.status).to eq(400)
+              expect(result.header("Content-Type")).to start_with("application/problem+json")
+              expect(JSON.parse(result.body)).to include("title" => "Malformed request", "status" => 400)
+            ensure
+              Permittable.error_format = :envelope
+            end
+
+            it "leaves a root block that declares `_json` reading it, as a rootless contract does" do
+              stub_const("User", Class.new(ActiveRecord::Base) { self.table_name = "wrap_root_users" }) if model
+              controller = Class.new(base) do
+                include Permittable
+
+                def self.controller_path
+                  "users"
+                end
+
+                wrap_parameters format: [:json]
+                permit_params(:update, root: :user, unknown: :error, enforce: true) { optional :_json, :string }
+
+                def update
+                  render json: permitted_params
+                end
+              end
+              stub_const("UsersController", controller)
+              result = IntegrationHarness.dispatch(controller, :update, method: "PATCH", raw_json: '"x"')
+              expect(result.status).to eq(200), result.body
+              expect(JSON.parse(result.body)).to eq(model ? {} : { "_json" => "x" })
+            end
+
+            it "still accepts the client's own envelope, a plain object body and a form post" do
+              controller = build_wrapped_controller(base, model: model, unknown: :error, enforce: true)
+              envelope = IntegrationHarness.dispatch(controller, :update, method: "PATCH", json: { user: { name: "x" } })
+              expect([envelope.status, JSON.parse(envelope.body)["permitted"]]).to eq([200, { "name" => "x" }])
+              plain = IntegrationHarness.dispatch(controller, :update, method: "PATCH", json: { name: "x" })
+              expect([plain.status, JSON.parse(plain.body)["permitted"]]).to eq([200, { "name" => "x" }])
+              form = IntegrationHarness.dispatch(controller, :update, method: "PATCH", params: "user[name]=x")
+              expect([form.status, JSON.parse(form.body)["permitted"]]).to eq([200, { "name" => "x" }])
+            end
+          end
         end
       end
     end
