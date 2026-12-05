@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixed
+- **The concern's public methods were routable actions.** A `post "users/:action"` route answered `/users/enforce_params_contract` with 204 and `/users/permitted_params` with a 500; they are now `ActionNotFound` and no longer in `action_methods`. (#193)
 - **The exported schema no longer publishes the `default:` of a field with `transform:`.** `transform: ->(v) { v.to_i }, default: 25` on a `:string` exported `"default": 25` under `"type": "string"`, a default the schema itself refuses. The default is now left out, also for an array holding such a field, and `x-permittable-transformed` still marks the transformed field itself. (#192)
 - **The unknown-type error for a field now names `json` among the supported types.** `optional :t, :time` listed only the scalar types, though `:json` is accepted. (#192)
 - **A translation's `%%` escape is left as written, so `"%%{param} %{param}"` gives `"%%{param} age"`.** It was `"%age"`, because the `%` of `%%` was read as the start of `%{param}`. (#191)
