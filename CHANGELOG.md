@@ -4,6 +4,22 @@
 
 ### Fixed
 - **`permittable:openapi`, `:generate` and `:audit` now load every engine's controllers on Rails 6.1 with the classic autoloader.** They eager-loaded the app alone, so an in-app or mounted engine's contracts were missing from the export and its controllers got no drafts; they now eager-load like Rails' boot does. (#201)
+### Changed
+- **The guide now says what `check_column_types` does not catch and which messages `violate!` uses.** The numeric group lets a `:float` over an integer column truncate `"2.9"` to `2`, and `violate!` in `finalize` ignores the field's own `message:` Hash. Docs only. (#200)
+### Fixed
+- **`permittable:generate` reads `params[:user].permit(...)`, `params.fetch(:user, {}).permit(...)` and safe-navigated calls such as `params&.require(:user)&.permit(...)` like `require(:user).permit(...)`.** They were not scanned, so the draft fell back to every column, `admin` included. (#199)
+- **`permittable:generate` leaves a TODO for `permit!`, a permit or `expect` call it cannot read (`params.dig(:user).permit(...)`), and a `fetch` default or `params[:user]&.permit(...)`.** The draft quotes an unreadable call and declares no field from it, instead of ignoring it silently. Its root still counts toward the draft's envelope. (#199)
+- **`permittable:generate` no longer advises a nested block or an array for a `time` or `binary` column.** A client sends `"07:30"` as a string, so that advice refused every request the legacy permit accepted. (#199)
+- **An array of hashes reads an empty `{}` as `[]`.** Strong params permits that `fields_for` shape, but the field answered `invalid_type`; `length:` and `required` now treat it as an empty array. (#197)
+- **The multipart OpenAPI export accepts a negative index (`items[-1][x]`).** The runtime reads it, as strong params does, but the pattern allowed only digits. (#197)
+- **A `root:` contract whose root is the wrapper key no longer accepts a non-object JSON body.** With Rails' default `wrap_parameters`, `[{"name":"x"}]`, `"x"`, `5` or `null` was a 200 with nothing permitted (or a 422 for an `unknown` `_json`); it is now the 400 `user` missing a request without the wrapper gets. (#196)
+- **`check_column_types` refuses `:date` over a `time` column or an `attribute :x, :time` with no column.** Every value was cast to `NULL` and stored as nothing, so `optional :opens_at, :date` now raises `ArgumentError` at class load. Declare it `:datetime` (keeps the time of day) or migrate the column. (#195)
+- **The enum `in:` refusal no longer says assignment raises for a Rails 7.1+ `validate:` enum.** It says the value fails the model's enum validation. (#195)
+- **A Metal controller with `ActionController::Rendering` but not `Renderers::All` answers a rejected request with 422.** It sent `200 text/plain " "` and skipped the action; the gem now writes the JSON or problem body itself there. (#194)
+- **The concern's public methods were routable actions.** A `post "users/:action"` route answered `/users/enforce_params_contract` with 204 and `/users/permitted_params` with a 500; they are now `ActionNotFound` and no longer in `action_methods`. (#193)
+- **The exported schema no longer publishes the `default:` of a field with `transform:`.** `transform: ->(v) { v.to_i }, default: 25` on a `:string` exported `"default": 25` under `"type": "string"`, a default the schema itself refuses. The default is now left out, also for an array holding such a field, and `x-permittable-transformed` still marks the transformed field itself. (#192)
+- **The unknown-type error for a field now names `json` among the supported types.** `optional :t, :time` listed only the scalar types, though `:json` is accepted. (#192)
+- **A translation's `%%` escape is left as written, so `"%%{param} %{param}"` gives `"%%{param} age"`.** It was `"%age"`, because the `%` of `%%` was read as the start of `%{param}`. (#191)
 
 ## 0.17.0 (2026-11-22)
 <!-- title: rootless contracts refuse router keys, stricter strings and integer enums, and GET contracts exported as query parameters -->

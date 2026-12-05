@@ -634,8 +634,15 @@ module Permittable
       return [message, false] unless message&.include?("%")
 
       values = { param: param.to_s, code: code.to_s }
-      [message.gsub(/%\{(\w+)\}/) { values.fetch(Regexp.last_match(1).to_sym, Regexp.last_match(0)) },
-       message.match?(/%\{param\}/)]
+      names_param = false
+      text = message.gsub(/%%|%\{(\w+)\}/) do
+        name = Regexp.last_match(1)
+        next "%%" unless name
+
+        names_param = true if name == "param"
+        values.fetch(name.to_sym, Regexp.last_match(0))
+      end
+      [text, names_param]
     end
 
     def default_translation(code)
@@ -721,7 +728,21 @@ module Permittable
     end
   end
 
+  # The concern's own methods are public (hosts and the RSpec helpers call
+  # them), but Rails only treats a method of an abstract ancestor as internal,
+  # so they would be routable actions: POST /users/:action named
+  # enforce_params_contract answered 204 running no action. Extended only
+  # where action_methods exists (not on a plain-Ruby params host). Rails
+  # memoizes in @action_methods and clears it in clear_action_methods!, so
+  # this reuses that ivar rather than keeping its own.
+  module ActionMethods
+    def action_methods
+      @action_methods ||= super - Permittable.public_instance_methods(false).map!(&:to_s)
+    end
+  end
+
   included do
+    extend ActionMethods if respond_to?(:action_methods)
     class_attribute :permittable_contracts, instance_accessor: false, default: []
     # The skips of enforce_params_contract SkipRecorder saw (see Audit).
     class_attribute :permittable_skips, instance_accessor: false, default: nil
@@ -1934,7 +1955,7 @@ module Permittable
       else
         assert_opts!(name, opts, SCALAR_OPTS)
         field = { name: name, kind: :scalar, required: required,
-                  type: scalar_type!(name, type || :string), **opts }
+                  type: scalar_type!(name, type || :string, [*SCALAR_TYPES, JSON_TYPE]), **opts }
         validate_scalar_opts!(field)
       end
       @fields << field
@@ -1956,12 +1977,14 @@ module Permittable
             "(allowed: #{allowed.map(&:inspect).join(', ')})"
     end
 
-    def scalar_type!(name, type)
+    # `listed` is what the message names: a field also takes :json, an array's
+    # `of:` does not. :json is handled before this is reached, so only the text differs.
+    def scalar_type!(name, type, listed = SCALAR_TYPES)
       type = type.to_sym
       return type if SCALAR_TYPES.include?(type)
 
       raise ArgumentError, "#{LABEL}: field :#{name} has unknown type :#{type} " \
-                           "(supported: #{SCALAR_TYPES.join(', ')})"
+                           "(supported: #{listed.join(', ')})"
     end
 
     def nested_fields!(name, &)
@@ -2914,9 +2937,10 @@ module Permittable
   #
   # The request is asked only when the answer can matter. A controller none
   # of whose contracts reads its input without the copy (see
-  # permittable_drops_wrapper_copy?) — only rooted contracts, say, or the
-  # default `unknown: :ignore` with no field of the wrapper's name — paid a
-  # content-type lookup and a params read on every request for nothing.
+  # permittable_reads_wrapper_copy?) — only rooted contracts of another name,
+  # say, or the default `unknown: :ignore` with no field of the wrapper's
+  # name — paid a content-type lookup and a params read on every request for
+  # nothing.
   # Everything the gate reads is class-level (the wrapper's formats and name,
   # and the contracts), so a skipped probe touches nothing of the request.
   # The formats come first, in ParamsWrapper's own order: with none it never
@@ -2938,7 +2962,7 @@ module Permittable
     return if _wrapper_formats.empty?
 
     key = _wrapper_key&.to_s
-    return unless key && self.class.permittable_contracts.any? { |rule| permittable_drops_wrapper_copy?(rule, key) }
+    return unless key && self.class.permittable_contracts.any? { |rule| permittable_reads_wrapper_copy?(rule, key) }
     return unless _wrapper_enabled?
 
     key unless request.parameters.key?(key)
@@ -3245,6 +3269,14 @@ module Permittable
 
     key = rule[:root].to_s
     value = raw[key]
+    # ParamsWrapper copies a non-object body under its key too (`user: {}`
+    # with a model, `user: {_json: ..}` without), which would pass as the
+    # client's envelope. The client sent no root, so it is missing. Judged
+    # by the body's own keys: a query string or path parameter beside `_json`
+    # is no object body either. A root block declaring `_json` reads it on
+    # purpose, as a rootless contract's declared `_json` does.
+    value = nil if key == @permittable_wrapper_key && rule[:fields].none? { |f| f[:name].to_s == "_json" } &&
+                   permittable_json_scalar_body?(raw, request.request_parameters.keys - [key])
     return value if value.is_a?(Hash)
 
     # A root that is absent and a root sent with the wrong shape
@@ -3273,10 +3305,13 @@ module Permittable
   # client sent (the router's, the path's and ParamsWrapper's keys are not
   # the client's) and not itself a Hash.
   def permittable_non_object_body?(rule, raw)
-    sent = raw.keys - UNCHECKED_TOP_LEVEL_KEYS - permittable_request_supplied_keys -
-           [@permittable_wrapper_key, permittable_configured_csrf_key]
-    rule[:unknown] == :error && sent == ["_json"] && !raw["_json"].is_a?(Hash) &&
-      rule[:fields].none? { |f| f[:name].to_s == "_json" } &&
+    rule[:unknown] == :error && rule[:fields].none? { |f| f[:name].to_s == "_json" } &&
+      permittable_json_scalar_body?(raw, raw.keys - UNCHECKED_TOP_LEVEL_KEYS - permittable_request_supplied_keys -
+                                         [@permittable_wrapper_key, permittable_configured_csrf_key])
+  end
+
+  def permittable_json_scalar_body?(raw, sent)
+    sent == ["_json"] && !raw["_json"].is_a?(Hash) &&
       respond_to?(:request) && request.respond_to?(:content_mime_type) &&
       request.content_mime_type&.symbol == :json
   end
@@ -3460,10 +3495,11 @@ module Permittable
   # fields_for_style?: every key an integer, every value a hash) and
   # accepts_nested_attributes_for reads its values in order, so an
   # `array ... do` field reads them as its elements. Paths then count the
-  # records in the order sent. An empty Hash, or one of scalars, is not this
+  # records in the order sent. An empty Hash is that shape with no records (as
+  # strong params permits it) and reads as []; a Hash of scalars is not this
   # shape and stays invalid_type.
   def permittable_fields_for_records?(field, value)
-    field[:fields] && value.is_a?(Hash) && !value.empty? &&
+    field[:fields] && value.is_a?(Hash) &&
       value.all? { |key, record| key.to_s.match?(/\A-?\d+\z/) && record.is_a?(Hash) }
   end
 
@@ -3738,11 +3774,18 @@ module Permittable
     key && permittable_drops_wrapper_copy?(rule, key) ? source.except(key) : source
   end
 
+  # Whether the probe's answer matters to `rule`: it drops the copy, or its
+  # root is the copy's key and a non-object body must not pass as that root.
+  def permittable_reads_wrapper_copy?(rule, key)
+    rule[:root] ? rule[:root].to_s == key : permittable_drops_wrapper_copy?(rule, key)
+  end
+
   # Whether `rule` reads its input without ParamsWrapper's copy under `key`
   # — and so whether the probe's answer changes anything for it, which is
   # why permittable_wrapper_copy_key asks this too before touching the
   # request. Not for a rooted contract: it reads the copy as its root, which
-  # is exactly what ParamsWrapper is for. Not for a rootless one declaring
+  # is exactly what ParamsWrapper is for (a non-object body's copy is not a
+  # root: see permittable_root_hash). Not for a rootless one declaring
   # `key` as a hash container (a nested block or :json) either: that
   # contract is reading the copy ON PURPOSE, a root: spelled as a field, and
   # it worked that way before the copy was ever dropped — dropping it would
