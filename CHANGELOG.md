@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixed
+- **A `root:` contract whose root is the wrapper key no longer accepts a non-object JSON body.** With Rails' default `wrap_parameters`, `[{"name":"x"}]`, `"x"`, `5` or `null` was a 200 with nothing permitted (or a 422 for an `unknown` `_json`); it is now the 400 `user` missing a request without the wrapper gets. (#196)
 - **`check_column_types` refuses `:date` over a `time` column or an `attribute :x, :time` with no column.** Every value was cast to `NULL` and stored as nothing, so `optional :opens_at, :date` now raises `ArgumentError` at class load. Declare it `:datetime` (keeps the time of day) or migrate the column. (#195)
 - **The enum `in:` refusal no longer says assignment raises for a Rails 7.1+ `validate:` enum.** It says the value fails the model's enum validation. (#195)
 - **A Metal controller with `ActionController::Rendering` but not `Renderers::All` answers a rejected request with 422.** It sent `200 text/plain " "` and skipped the action; the gem now writes the JSON or problem body itself there. (#194)
