@@ -157,9 +157,76 @@ RSpec.describe Permittable::Generator do
       expect([scan.root, scan.scalars]).to eq([:user, %i[name age]])
     end
 
-    it "still skips a paren-less call whose arguments hold a method call, rather than half-reading it" do
+    it "reads no field out of a paren-less call whose arguments hold a method call, and keeps it as a TODO" do
       scan = described_class.scan("params.require(:user).permit :name, *policy(record).extra")
-      expect(scan.calls).to eq(0)
+      expect([scan.calls, scan.root, scan.scalars, scan.unparsed]).to eq([0, :user, [], []])
+      expect(scan.unread).to eq(["params.require(:user).permit :name, *policy(record).extra"])
+      expect(scan).to be_found
+    end
+  end
+
+  describe ".scan of a permit call it cannot read" do
+    # Where such a call ends is a guess, so no field is read out of it: it is a
+    # TODO, never a half-read field list.
+    {
+      "a parenthesis inside a string" =>
+        "params.require(:user).permit(:name, f(\"(\"))\nhelper_method :a, :admin, :b\nlog \")\"",
+      "a parenthesis in a later string" => "params.require(:user).permit(:name, f(x), y: \")\", :email)",
+      "a paren-less call over two lines" => "params.require(:user).permit :name,\n  *policy(record).extra",
+      "a call wrapped in another call" => "respond_with(params.require(:user).permit :name, :email)",
+      "a call inside a list" => "x = [params.require(:user).permit :name, :admin]",
+      "a method call in the parentheses" => "params.permit(:name, *policy(a, b).keys)"
+    }.each do |label, source|
+      it "drafts no field from #{label}, only a TODO" do
+        scan = described_class.scan(source)
+        expect([scan.scalars, scan.unparsed, scan.calls]).to eq([[], [], 0])
+        expect(scan.unread.size).to eq(1)
+        expect(scan.unread.first).to include("params")
+      end
+    end
+
+    {
+      "parenthesised" => "params.expect(user: [:name, *policy(a).keys])",
+      "paren-less" => "params.expect user: [:name, *policy(a).keys]"
+    }.each do |label, source|
+      it "keeps a #{label} expect call with a method call in it as a TODO, with its root and no field" do
+        scan = described_class.scan(source)
+        expect([scan.root, scan.scalars, scan.calls]).to eq([:user, [], 0])
+        expect(scan.unread).to eq([source])
+      end
+    end
+
+    {
+      "a nested [] lookup" => ["params[:user][:profile].permit(:bio)", nil],
+      "dig" => ["params.dig(:user).permit(:name)", :user],
+      "dig of two keys" => ["params.dig(:user, :profile).permit(:name)", nil],
+      "a method on params" => ["params.except(:id).permit(:name)", nil],
+      "a chain over several lines" => ["params\n  .dig(:user)\n  .permit(:name)", :user],
+      "a fetch with a method call in its default" => ["params.fetch(:user, default(1)).permit(:name)", nil],
+      "a paren-less permit after a chain" => ["params.dig(:user).permit :name", :user]
+    }.each do |label, (source, root)|
+      it "keeps #{label} as a TODO, with no field, and counts its root only when it is one plain key" do
+        scan = described_class.scan(source)
+        expect([scan.root, scan.scalars, scan.calls, scan.unread.size]).to eq([root, [], 0, 1])
+        expect(scan.unread.first).to start_with("params")
+      end
+    end
+
+    it "does not count a call twice, or call a permit with no arguments unread" do
+      expect(described_class.scan("params.require(:user).permit(:name)").unread).to eq([])
+      expect(described_class.scan("params.require(:user).permit\nparams.dig(:a).permitted?").unread).to eq([])
+    end
+
+    it "shortens a long call to its first line, and keeps it beside the readable ones" do
+      scan = described_class.scan("params.require(:user).permit(:q)\nparams.require(:user).permit(*#{'x' * 200}(1))")
+      expect(scan.scalars).to eq(%i[q])
+      expect(scan.unread.first.length).to be <= 83
+      expect(scan.unread.first).to end_with("...")
+    end
+
+    it "keeps the call's own TODO beside a readable one" do
+      both = described_class.scan("params.require(:user).permit(:name)\nparams.require(:user).permit(*policy(@u).keys)")
+      expect([both.scalars, both.unread.size]).to eq([%i[name], 1])
     end
   end
 
@@ -170,6 +237,83 @@ RSpec.describe Permittable::Generator do
       expect(described_class.scan("params.require('user').permit :name").root).to eq(:user)
       # Not a key a contract root can name: skipped, not guessed.
       expect(described_class.scan('params.require("user name").permit(:name)').calls).to eq(0)
+    end
+  end
+
+  describe ".scan of a root looked up without require" do
+    {
+      "[]" => "params[:user].permit(:name, :age)",
+      "fetch with a default" => "params.fetch(:user, {}).permit(:name, :age)",
+      "fetch" => "params.fetch(:user).permit(:name, :age)",
+      "a safe-navigated permit" => "params.require(:user)&.permit(:name, :age)",
+      "a safe-navigated params and require" => "params&.require(:user).permit(:name, :age)",
+      "a safe-navigated params, require and permit" => "params&.require(:user)&.permit(:name, :age)",
+      "a safe-navigated params and fetch" => "params&.fetch(:user, {}).permit(:name, :age)",
+      "a safe-navigated params and expect" => "params&.expect(user: [:name, :age])"
+    }.each do |label, source|
+      it "reads #{label} as the same root and fields as require(:user).permit" do
+        scan = described_class.scan(source)
+        expect([scan.calls, scan.root, scan.scalars]).to eq([1, :user, %i[name age]])
+      end
+    end
+
+    it "reads a safe-navigated params.permit as the rootless call" do
+      expect(described_class.scan("params&.permit(:name)").scalars).to eq(%i[name])
+    end
+
+    it "gives [] and require no comma tail, as a fetch default has" do
+      expect(described_class.scan("params[:user, :x].permit(:name)").calls).to eq(0)
+      expect(described_class.scan("params.require(:user, :profile).permit(:name)").calls).to eq(0)
+      expect(described_class.scan("foo(params[:a, b], c).permit(:x)").calls).to eq(0)
+    end
+
+    it "does not close a [ lookup with a parenthesis" do
+      expect(described_class.scan("params[:user).permit(:name)").calls).to eq(0)
+    end
+
+    it "reads a fetch with a block default like one with a default argument" do
+      scan = described_class.scan("params.fetch(:user) { {} }.permit(:name)")
+      expect([scan.calls, scan.root, scan.scalars, scan.default_roots, scan.unread]).to eq([1, :user, %i[name], [:user], []])
+      expect(described_class.scan("params.fetch(:user) { |k| { k => 1 } }.permit(:name)").default_roots).to eq([:user])
+    end
+
+    it "notes the missing root of an unreadable call too, when its root wins" do
+      expect(described_class.scan("params.fetch(:post, {}).permit(policy(x).keys)").default_roots).to eq([:post])
+      expect(described_class.scan("params[:post]&.permit(f(x))").default_roots).to eq([:post])
+      expect(described_class.scan("params.require(:post).permit(f(x))").default_roots).to eq([])
+    end
+
+    it "notes that a safe-navigated permit after a [] lookup answered a request without the root" do
+      expect(described_class.scan("params[:user]&.permit(:name)").default_roots).to eq([:user])
+      expect(described_class.scan("params[:user].permit(:name)").default_roots).to eq([])
+      expect(described_class.scan("params.require(:user)&.permit(:name)").default_roots).to eq([])
+    end
+
+    # Four times the input takes about four times as long when the scan is
+    # linear and sixteen when it is quadratic; a ratio, not a clock limit, so
+    # a loaded machine does not fail it.
+    it "scans many unclosed lookups and unreadable calls in near-linear time" do
+      seconds = lambda do |piece, times|
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        described_class.scan(piece * times)
+        Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+      end
+      ["params[:a, b] ", "params.permit :a, f(x) ", "params.permit(x(", "params.permit(x(1)) ", "params.params.",
+       "params.dig(x"].each do |piece|
+        seconds.call(piece, 100)
+        expect(seconds.call(piece, 3200)).to be < 8 * [seconds.call(piece, 800), 0.05].max
+      end
+    end
+
+    it "notes that a fetch with a default answered a request without the root" do
+      expect(described_class.scan("params.fetch(:user, {}).permit(:name)").default_roots).to eq([:user])
+      expect(described_class.scan("params.fetch(:user).permit(:name)").default_roots).to eq([])
+      expect(described_class.scan("params.require(:user).permit(:name)").default_roots).to eq([])
+    end
+
+    it "keeps permit! visible as an unreadable argument, never as a field list" do
+      scan = described_class.scan("params.require(:user).permit!")
+      expect([scan.calls, scan.root, scan.scalars, scan.unparsed]).to eq([1, :user, [], ["permit!"]])
     end
   end
 
@@ -267,9 +411,9 @@ RSpec.describe Permittable::Generator do
       expect(scan.arrays).to eq(%i[tag_names])
     end
 
-    it "skips a call whose arguments contain a method call, rather than half-reading it" do
+    it "reads no field from a call whose arguments contain a method call, rather than half-reading it" do
       scan = described_class.scan("params.expect(user: [:name, *extra_keys()])")
-      expect(scan).not_to be_found
+      expect([scan.scalars, scan.unread]).to eq([[], ["params.expect(user: [:name, *extra_keys()])"]])
     end
 
     it "merges expect and permit calls from the same controller" do
@@ -679,6 +823,46 @@ RSpec.describe Permittable::Generator do
       expect(draft).to match(/# TODO: thumbnail \(binary\) has no contract type/)
     end
 
+    # A client sends a time as text ("07:30"), so a nested block or an array
+    # would refuse every request the legacy permit accepted.
+    it "advises a text field, not a nested block or an array, for a scalar column with no contract type" do
+      ActiveRecord::Schema.define do
+        create_table(:gen_shifts) do |t|
+          t.string :name
+          t.time :wake_at
+        end
+      end
+      stub_const("GenShift", Class.new(TestModel) { self.table_name = "gen_shifts" })
+      draft = described_class.draft(model: GenShift, scan: described_class.scan("params.require(:gen_shift).permit(:name, :wake_at)"))
+      expect(draft).to match(/# TODO: wake_at \(time\) has no contract type — declare it by hand.*`:string` with a `format:`/)
+      expect(draft).not_to include("nested block")
+    ensure
+      ActiveRecord::Base.connection.drop_table(:gen_shifts, if_exists: true)
+    end
+
+    it "drafts a TODO when the legacy fetch default accepted a request without the root" do
+      draft = described_class.draft(model: GenArticle, scan: described_class.scan("params.fetch(:gen_article, {}).permit(:title)"))
+      expect(draft).to include("# TODO: legacy accepted a request without `gen_article`")
+    end
+
+    it "drafts the columns with a TODO when the only permit call could not be read" do
+      scan = described_class.scan("params.require(:gen_article).permit(*policy(@a).keys)")
+      draft = described_class.draft(model: GenArticle, scan: scan)
+      expect(draft).to include("root: :gen_article").and include("optional :title")
+      expect(draft).to include("# TODO: could not read this params call; declare its fields by hand: " \
+                               "params.require(:gen_article).permit(*policy(@a).keys)")
+    end
+
+    it "words the missing-root TODO for the spelling that answered the request" do
+      draft = described_class.draft(model: GenArticle, scan: described_class.scan("params[:gen_article]&.permit(:title)"))
+      expect(draft).to include("# TODO: legacy accepted a request without `gen_article` (a `fetch` default or `&.permit` answered it)")
+    end
+
+    it "drafts a TODO, with the columns, for permit!, which names no fields" do
+      draft = described_class.draft(model: GenArticle, scan: described_class.scan("params.require(:gen_article).permit!"))
+      expect(draft).to include("root: :gen_article").and include("# TODO: could not parse from the permit call: permit!")
+    end
+
     it "produces a draft that loads as a real contract and validates a request" do
       klass = permittable_class { class_eval(Permittable::Generator.draft(model: GenArticle)) }
       expect(klass.permit_rule_for("create")).not_to be_nil
@@ -776,7 +960,7 @@ RSpec.describe Permittable::Generator do
     end
 
     it "leaves a TODO for an array column whose element type has no scalar contract type" do
-      expect(draft).to match(/# TODO: labels \(jsonb\[\]\) has no contract type/)
+      expect(draft).to match(/# TODO: labels \(jsonb\[\]\) has no contract type — declare it as an `array ... do` block/)
     end
 
     it "produces a draft that accepts the array the column stores" do
@@ -1885,6 +2069,36 @@ RSpec.describe Permittable::Generator do
       expect(draft).to include("root: :gen_post, model: GenPost")
       expect(draft).to include("# TODO: belongs to another envelope (search): params.require(:search).permit(:q, :sort, :page)")
       expect(load_draft(draft)[:root]).to eq(:gen_post)
+    end
+
+    it "counts the root of a call it cannot read toward the model's envelope, and still reads no field from it" do
+      draft = described_class.for_controller(controller, source: <<~RUBY)
+        def index = params.permit(:page)
+        def update = params.require(:gen_post).permit(policy(@post).permitted_attributes)
+      RUBY
+      expect(draft).to include("root: :gen_post, model: GenPost").and include("required :title, :string")
+      expect(draft).to include("# TODO: outside the gen_post envelope, so not in this contract: :page")
+      expect(draft).to include("# TODO: could not read this params call; declare its fields by hand: params.require(:gen_post)")
+    end
+
+    it "counts the root of an expect call it cannot read toward the model's envelope" do
+      source = "params.permit(:page)\nparams.expect(gen_post: [:title, *policy(@p).extra])"
+      scan = described_class.scan(source, model: GenPost)
+      expect([scan.root, scan.scalars, scan.unread.size]).to eq([:gen_post, [], 1])
+    end
+
+    it "lets the root of a call it cannot read compete with a rootless call's fields" do
+      source = "def index = params.permit(:page)\nparams.require(:gen_user).permit(policy(@post).permitted_attributes)"
+      [nil, GenPost].each do |model|
+        scan = described_class.scan(source, model: model)
+        expect([scan.root, scan.scalars, scan.unread.size]).to eq([:gen_user, [], 1])
+      end
+    end
+
+    it "roots a draft at the envelope of the only call, even one it cannot read" do
+      scan = described_class.scan("params.require(:post_form).permit(*policy(@p).keys)", model: GenPost)
+      expect([scan.root, scan.scalars, scan.calls]).to eq([:post_form, [], 0])
+      expect(scan.unread.size).to eq(1)
     end
 
     it "roots at the model's envelope even with no parsed fields, and falls back to the columns" do

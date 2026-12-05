@@ -13,7 +13,7 @@ require "fileutils"
 namespace :permittable do
   desc "Export an OpenAPI 3.1 document generated from every Permittable contract"
   task :openapi, [:output] => :environment do |_t, task_args|
-    Rails.application.eager_load!
+    Permittable::Audit.eager_load_app!
 
     controllers = Permittable::Audit.rails_controllers.select do |controller|
       controller.respond_to?(:permittable_contracts) && controller.permittable_contracts.any?
