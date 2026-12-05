@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Fixed
+- **`permittable:generate` reads `params[:user].permit(...)`, `params.fetch(:user, {}).permit(...)` and safe-navigated calls such as `params&.require(:user)&.permit(...)` like `require(:user).permit(...)`.** They were not scanned, so the draft fell back to every column, `admin` included. (#199)
+- **`permittable:generate` leaves a TODO for `permit!`, a permit or `expect` call it cannot read (`params.dig(:user).permit(...)`), and a `fetch` default or `params[:user]&.permit(...)`.** The draft quotes an unreadable call and declares no field from it, instead of ignoring it silently. Its root still counts toward the draft's envelope. (#199)
+- **`permittable:generate` no longer advises a nested block or an array for a `time` or `binary` column.** A client sends `"07:30"` as a string, so that advice refused every request the legacy permit accepted. (#199)
 - **An array of hashes reads an empty `{}` as `[]`.** Strong params permits that `fields_for` shape, but the field answered `invalid_type`; `length:` and `required` now treat it as an empty array. (#197)
 - **The multipart OpenAPI export accepts a negative index (`items[-1][x]`).** The runtime reads it, as strong params does, but the pattern allowed only digits. (#197)
 - **A `root:` contract whose root is the wrapper key no longer accepts a non-object JSON body.** With Rails' default `wrap_parameters`, `[{"name":"x"}]`, `"x"`, `5` or `null` was a 200 with nothing permitted (or a 422 for an `unknown` `_json`); it is now the 400 `user` missing a request without the wrapper gets. (#196)
