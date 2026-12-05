@@ -10,7 +10,7 @@
 namespace :permittable do
   desc "Draft Permittable contracts from models and existing permit calls"
   task :generate, [:controller] => :environment do |_t, task_args|
-    Rails.application.eager_load!
+    Permittable::Audit.eager_load_app!
 
     controllers = Permittable::Audit.rails_controllers
 

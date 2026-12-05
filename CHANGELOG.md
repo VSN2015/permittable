@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+### Fixed
+- **`permittable:openapi`, `:generate` and `:audit` now load every engine's controllers on Rails 6.1 with the classic autoloader.** They eager-loaded the app alone, so an in-app or mounted engine's contracts were missing from the export and its controllers got no drafts; they now eager-load like Rails' boot does. (#201)
 ### Changed
 - **The guide now says what `check_column_types` does not catch and which messages `violate!` uses.** The numeric group lets a `:float` over an integer column truncate `"2.9"` to `2`, and `violate!` in `finalize` ignores the field's own `message:` Hash. Docs only. (#200)
 ### Fixed

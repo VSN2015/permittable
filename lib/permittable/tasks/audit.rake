@@ -9,7 +9,7 @@
 namespace :permittable do
   desc "Report contract coverage across the route set (pass [strict] to fail on unguarded write actions)"
   task :audit, [:strict] => :environment do |_t, task_args|
-    Rails.application.eager_load!
+    Permittable::Audit.eager_load_app!
 
     # Every controller, not just the ones including Permittable — a controller
     # that never included it is unguarded, which is exactly the finding. Bare
