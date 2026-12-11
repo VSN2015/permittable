@@ -241,6 +241,15 @@ RSpec.describe Permittable::Generator do
   end
 
   describe ".scan of a root looked up without require" do
+    it "reads a lookup with a default when the root is spelled as a String" do
+      ['params["user"]&.permit(:name)', "params['user']&.permit(:name)", 'params.fetch("user", {}).permit(:name)',
+       "params.fetch('user', {}).permit(:name)", 'params.fetch("user") { {} }.permit(:name)'].each do |source|
+        expect(described_class.scan(source).default_roots).to eq([:user]), source
+      end
+      expect(described_class.scan('params["user"].permit(:name)').default_roots).to eq([])
+      expect(described_class.scan('params.require("user").permit(:name)').default_roots).to eq([])
+    end
+
     {
       "[]" => "params[:user].permit(:name, :age)",
       "fetch with a default" => "params.fetch(:user, {}).permit(:name, :age)",

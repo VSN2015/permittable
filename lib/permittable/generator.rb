@@ -903,9 +903,11 @@ module Permittable
     # Whether a root lookup answers a request without the root: a `fetch` with
     # a default (an argument or a block), or a `[]` followed by `&.permit`,
     # which gets nil and permits nothing. `require` raises instead.
+    #
+    # A String root's group ends inside its quotes, so one may come first.
     def fetch_default?(masked, match)
       index = (4..9).find { |group| match.begin(group) }
-      index && masked[match.end(index)...match.end(0)].match?(index < 7 ? /\A\s*\]\s*&\./ : /\A\s*(?:,|\)\s*\{)/)
+      index && masked[match.end(index)...match.end(0)].match?(index < 7 ? /\A["']?\s*\]\s*&\./ : /\A["']?\s*(?:,|\)\s*\{)/)
     end
 
     # A call's argument text and where the call ends, or nil when there is
