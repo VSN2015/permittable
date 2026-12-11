@@ -259,7 +259,8 @@ module Permittable
     # the keys (`exempt`, see exempt_keys) the runtime exempts at the top level.
     def form_schema(json_schema, rule, exempt)
       root = rule[:root] && rule[:root].to_s
-      form = { properties: {}, patterns: {}, required: [], groups: {}, strict: rule[:unknown] == :error }
+      form = { properties: {}, patterns: {}, required: [], groups: {}, clauses: [], dependent: {},
+               strict: rule[:unknown] == :error }
       flatten_form(json_schema, [], true, form, skip_group: root)
       if form[:strict] && root
         form[:patterns]["^(?!#{form_escape(root)}(?:\\[|$))"] = {}
@@ -270,6 +271,8 @@ module Permittable
       schema["patternProperties"] = form[:patterns] unless form[:patterns].empty?
       schema["additionalProperties"] = false if form[:strict]
       schema["required"] = form[:required] unless form[:required].empty?
+      schema["dependentRequired"] = form[:dependent] unless form[:dependent].empty?
+      form[:clauses].one? ? schema.merge!(form[:clauses].first) : (schema["allOf"] = form[:clauses] if form[:clauses].any?)
       schema["x-permittable-form-groups"] = form[:groups] unless form[:groups].empty?
       schema["x-permittable-finalize"] = true if rule[:finalize]
       schema
@@ -287,6 +290,7 @@ module Permittable
         form_group!(schema, path, required, form, skip_group)
         # A nullable container may be sent as null, which sends none of its parts.
         present = required && !Array(schema["type"]).include?("null")
+        form_clauses!(schema, path, present, form)
         schema["properties"].each do |key, child|
           flatten_form(child, path + [key], present && schema.fetch("required", []).include?(key), form,
                        skip_group: skip_group)
@@ -301,6 +305,35 @@ module Permittable
         end
         form[:patterns]["#{form_pattern(path).delete_suffix('$')}\\["] = {} if form[:strict] && form_opaque?(schema)
         form_leaf!(schema, path, required, form)
+      end
+    end
+
+    # The date_select clauses (see JsonSchema.date_parts_clauses!) of a
+    # container that is always there, under the flat part names. Inside an
+    # array's element or behind an optional or nullable container they
+    # would need a condition a flat body cannot state, so they stay off.
+    def form_clauses!(schema, path, present, form)
+      return unless present && !path.include?(:index)
+
+      renamed = form_rename(schema.slice("anyOf", "allOf", "not", "dependentRequired"), path)
+      form[:dependent].merge!(renamed.delete("dependentRequired") || {})
+      form[:clauses].concat(renamed["allOf"] || renamed.map { |key, clause| { key => clause } })
+    end
+
+    def form_rename(node, path)
+      case node
+      when Array then node.map { |item| form_rename(item, path) }
+      when Hash
+        node.to_h do |key, value|
+          renamed = case key
+                    when "dependentRequired"
+                      value.to_h { |k, v| [form_name(path + [k]), v.map { |n| form_name(path + [n]) }] }
+                    when "required" then value.map { |n| form_name(path + [n]) }
+                    else form_rename(value, path)
+                    end
+          [key, renamed]
+        end
+      else node
       end
     end
 

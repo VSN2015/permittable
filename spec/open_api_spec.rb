@@ -649,7 +649,7 @@ RSpec.describe Permittable::OpenAPI do
       end
     end
 
-    context "with a multipart body whose container may be null" do
+    context "with containers in a multipart body" do
       def form_controller(&declaration)
         IntegrationHarness.build_controller do
           include Permittable
@@ -687,6 +687,50 @@ RSpec.describe Permittable::OpenAPI do
         # a hash that is sent still needs its required parts
         sent = [["user[avatar]", "x", "a.png"], ["user[address][city]", "c"], ["user[address][geo][lat]", "1"]]
         expect(IntegrationHarness.dispatch(controller, :create, method: "POST", multipart: sent).status).to eq(200)
+      end
+
+      it "carries a date field's clauses over under the flat part names, as the runtime enforces them" do
+        controller = form_controller do
+          permit_params :create, root: :user, unknown: :error do
+            required :doc, :file
+            required :on, :date
+            required :address do
+              required :since, :date
+            end
+          end
+        end
+        schema = form_schema_of(controller)
+        parts = ->(container, name) { (1..3).to_h { |i| ["#{container}[#{name}(#{i}i)]", i == 1 ? "2020" : "1"] } }
+        base = { "user[doc]" => "x" }
+        ok = base.merge(parts.call("user", "on"), parts.call("user[address]", "since"))
+        keys = base.merge("user[on]" => "2020-01-02", "user[address][since]" => "2020-01-02")
+        lone = ok.merge("user[on(4i)]" => "1")
+        verdicts = {
+          "parts" => [ok, 200], "keys" => [keys, 200],
+          "no date" => [base, 422], "no nested date" => [base.merge(parts.call("user", "on")), 422],
+          "key and parts" => [ok.merge("user[on]" => "2020-01-02"), 422], "lone part" => [lone, 422]
+        }
+        verdicts.each do |label, (body, status)|
+          multipart = body.map { |name, value| name == "user[doc]" ? [name, value, "d.txt"] : [name, value] }
+          result = IntegrationHarness.dispatch(controller, :create, method: "POST", multipart: multipart)
+          expect([label, TinyJsonSchema.valid?(schema, body), result.status]).to eq([label, status == 200, status])
+        end
+      end
+
+      it "leaves a date field's clauses off when its container may be absent or is repeated" do
+        controller = form_controller do
+          permit_params :create, root: :user do
+            required :doc, :file
+            optional :address do
+              required :since, :date
+            end
+            array :stays do
+              required :on, :date
+            end
+          end
+        end
+        schema = form_schema_of(controller)
+        expect(schema.keys & %w[anyOf allOf not dependentRequired]).to eq([])
       end
     end
 
