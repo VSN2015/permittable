@@ -155,16 +155,32 @@ module Permittable
     # names ActiveStorage, which the default already covers. The location is
     # looked up once per controller, not once per route.
     def controller_entries(controller, routes, ignore: Permittable.audit_ignore, root: app_root)
-      key = OpenAPI.controller_key(controller) || controller.inspect
       missing = missing_lookup(controller)
       outside = :outside_root if outside_root?(controller, root)
-      routes.select { |route| route[:controller].to_s == key }.map do |route|
+      routed_to(controller, routes).map do |route|
+        key = route[:controller].to_s
         action = route[:action].to_s
         rule = rule_for(controller, action)
         inert = inert_reason(controller, rule, action)
         Entry.new(controller: key, action: action, verb: route[:verb], path: route[:path],
                   rule: (rule unless inert), missing_action: missing[action], route: route[:route],
                   ignored: configured_ignore(key, action, ignore) || outside, inert: inert)
+      end
+    end
+
+    # The routes Rails sends to `controller`: it constantizes the route's
+    # `controller:` key, so a key naming a controller class belongs to that
+    # class by identity, not to whichever class reports the key as its
+    # controller_path, which a class may override
+    # (`def self.controller_path = "posts"`) without changing where the router
+    # dispatches. A key naming no controller class (a hand-built descriptor)
+    # falls back to the controller_path.
+    def routed_to(controller, routes)
+      path = OpenAPI.controller_key(controller) || controller.inspect
+      routes.select do |route|
+        key = route[:controller].to_s
+        resolved = OpenAPI.routed_controller(key)
+        resolved ? resolved.equal?(controller) : key == path
       end
     end
 
@@ -478,8 +494,7 @@ module Permittable
     # and not to an action Rails would 404. Lazy, so the resolver is asked
     # only about actions some contract declares.
     def reach_lookup(controller, routes)
-      key = OpenAPI.controller_key(controller) || controller.inspect
-      routed = routes.select { |route| route[:controller].to_s == key }.to_set { |route| route[:action].to_s }
+      routed = routed_to(controller, routes).to_set { |route| route[:action].to_s }
       missing = missing_lookup(controller)
       Hash.new { |memo, action| memo[action] = routed.include?(action) && !missing[action] }
     end

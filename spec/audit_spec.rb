@@ -68,6 +68,42 @@ RSpec.describe Permittable::Audit do
       expect(legacy.mode).to be_nil
     end
 
+    # Rails constantizes the route's controller key ("admin/posts" ->
+    # Admin::PostsController), so an overridden controller_path (shared views)
+    # changes neither where the route goes nor what the audit must report.
+    context "when a controller overrides controller_path" do
+      let(:routes) { [{ controller: "admin/posts", action: "create", verb: "post", path: "/admin/posts" }] }
+
+      before do
+        stub_const("Admin", Module.new)
+        stub_const("Admin::PostsController", Class.new(ActionController::Metal) do
+          def self.controller_path = "posts"
+          def create = head(:created)
+        end)
+      end
+
+      it "lists the routed action under the route's key, and flags the missing contract" do
+        found = described_class.entries(controllers: [Admin::PostsController], routes: routes)
+        expect(found.map { |e| [e.controller, e.action, e.covered?, e.body?] }).to eq([["admin/posts", "create", false, true]])
+        expect(described_class.summary(found)[:uncovered_with_body]).to eq(1)
+      end
+
+      it "does not call a contract on a routed action stale" do
+        posts = Admin::PostsController
+        posts.include(Permittable)
+        posts.permit_params(:create) { required :name, :string }
+        expect(described_class.stale(controllers: [posts], routes: routes)).to eq({})
+      end
+
+      it "does not hand the route to another class that reports the key as its controller_path" do
+        stub_const("Admin::OtherController", Class.new(ActionController::Metal) do
+          def self.controller_path = "admin/posts"
+        end)
+        found = described_class.entries(controllers: [Admin::OtherController], routes: routes)
+        expect(found).to be_empty
+      end
+    end
+
     it "knows which uncovered actions accept a request body" do
       uncovered = entries.reject(&:covered?)
       expect(uncovered.select(&:body?).map { |e| [e.controller, e.action] })
