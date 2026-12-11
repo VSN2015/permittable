@@ -649,6 +649,47 @@ RSpec.describe Permittable::OpenAPI do
       end
     end
 
+    context "with a multipart body whose container may be null" do
+      def form_controller(&declaration)
+        IntegrationHarness.build_controller do
+          include Permittable
+
+          def self.controller_path = "forms"
+          class_eval(&declaration)
+          def create = render(json: permitted_params.to_h.slice("address", "on"))
+        end
+      end
+
+      def form_schema_of(controller)
+        doc = described_class.document(
+          controllers: [controller], routes: [{ controller: "forms", action: "create", verb: "POST", path: "/forms" }]
+        )
+        doc["paths"]["/forms"]["post"]["requestBody"]["content"]["multipart/form-data"]["schema"]
+      end
+
+      it "does not flat-require the parts of a nullable container, as the runtime accepts its null" do
+        controller = form_controller do
+          permit_params :create, root: :user do
+            required :avatar, :file
+            required :address, nullable: true do
+              required :city, :string
+              required :geo do
+                required :lat, :string
+              end
+            end
+          end
+        end
+        schema = form_schema_of(controller)
+        expect(schema["required"]).to eq(["user[avatar]"])
+        null_address = [["user[avatar]", "x", "a.png"], ["user[address]", ""]]
+        expect(TinyJsonSchema.valid?(schema, null_address.to_h { |name, value, _| [name, value] })).to be(true)
+        expect(IntegrationHarness.dispatch(controller, :create, method: "POST", multipart: null_address).status).to eq(200)
+        # a hash that is sent still needs its required parts
+        sent = [["user[avatar]", "x", "a.png"], ["user[address][city]", "c"], ["user[address][geo][lat]", "1"]]
+        expect(IntegrationHarness.dispatch(controller, :create, method: "POST", multipart: sent).status).to eq(200)
+      end
+    end
+
     # Rails merges the router's path parameters over the body's keys, so a
     # rootless field the route fills from the URL is read from the URL and
     # validated there: `PATCH /widgets/7` with a body of {"name":"x"} is a

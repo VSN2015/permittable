@@ -285,8 +285,10 @@ module Permittable
     def flatten_form(schema, path, required, form, skip_group: nil)
       if form_container?(schema, "object")
         form_group!(schema, path, required, form, skip_group)
+        # A nullable container may be sent as null, which sends none of its parts.
+        present = required && !Array(schema["type"]).include?("null")
         schema["properties"].each do |key, child|
-          flatten_form(child, path + [key], required && schema.fetch("required", []).include?(key), form,
+          flatten_form(child, path + [key], present && schema.fetch("required", []).include?(key), form,
                        skip_group: skip_group)
         end
       elsif form_container?(schema, "array") && form_container?(schema["items"], "object")
