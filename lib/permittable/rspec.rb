@@ -724,7 +724,26 @@ module Permittable
       def accepted_ok?
         return false unless @violations.empty?
 
-        @returning.nil? || @result.to_h == ActiveSupport::HashWithIndifferentAccess.new(@returning).to_h
+        @returning.nil? || same_value?(@result.to_h, ActiveSupport::HashWithIndifferentAccess.new(@returning).to_h)
+      end
+
+      # Equal AND of the same type: `30 == 30.0` and `10 == BigDecimal("10")`
+      # (BigDecimal#eql? is ==, too), so a value the contract cast to the
+      # wrong type matched. Hashes and Arrays are walked, so a nested one is
+      # held to it as well; everything else is eql?.
+      def same_value?(expected, actual)
+        case expected
+        when Hash
+          actual.is_a?(Hash) && expected.size == actual.size &&
+            expected.all? { |key, value| actual.key?(key) && same_value?(value, actual[key]) }
+        when Array
+          actual.is_a?(Array) && expected.size == actual.size &&
+            expected.each_index.all? { |i| same_value?(expected[i], actual[i]) }
+        when Numeric
+          expected.instance_of?(actual.class) && expected == actual
+        else
+          expected.eql?(actual)
+        end
       end
 
       def rejected_ok?
@@ -982,7 +1001,7 @@ module Permittable
 
         expected = ActiveSupport::HashWithIndifferentAccess.new(@returning).to_h
         actual = @result.to_h
-        return "" if expected == actual || printable(expected) != printable(actual)
+        return "" if same_value?(expected, actual) || printable(expected) != printable(actual)
 
         # A filter on the root itself masks the whole hash, leaving the root as the one path.
         paths = differing_paths(expected, actual, redacted(expected), redacted(actual)).map { |path| path || @root.to_s }
@@ -1005,7 +1024,7 @@ module Permittable
             differing_paths(expected[i], actual[i], expected_masked[i], actual_masked[i], "#{prefix}[#{i}]")
           end
         else
-          expected == actual ? [] : [prefix]
+          same_value?(expected, actual) ? [] : [prefix]
         end
       end
 

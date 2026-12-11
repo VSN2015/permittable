@@ -640,6 +640,38 @@ RSpec.describe "Permittable RSpec matchers" do
                                            .returning("name" => "Jo", "email" => "a@b.co", "age" => 30, "plan" => "free")
     end
 
+    # Hash#== compares 30 with 30.0 and 10 with BigDecimal("10"), so a value
+    # cast to the wrong type matched.
+    context "when returning names a value of another type" do
+      let(:typed) do
+        Class.new(FakeController) do
+          include Permittable
+
+          def self.name = "TypedController"
+
+          permit_params :create, root: :user do
+            required :age, :float
+            optional :price, :decimal
+            optional :born, :date
+            optional :tags, :json
+          end
+        end
+      end
+      let(:payload) { { user: { age: "30", price: "10", born: "2020-01-02", tags: { n: "1" } } } }
+      let(:exact) { { "age" => 30.0, "price" => BigDecimal("10"), "born" => Date.new(2020, 1, 2), "tags" => { "n" => "1" } } }
+
+      it "passes for the exact types, nested hashes included" do
+        expect(typed).to accept_params(payload).for_action(:create).returning(exact)
+      end
+
+      it "fails for an Integer where the contract casts a Float or a Decimal, or a Time for a Date" do
+        [exact.merge("age" => 30), exact.merge("price" => 10), exact.merge("born" => Time.utc(2020, 1, 2))].each do |wrong|
+          message = failure_of { expect(typed).to accept_params(payload).for_action(:create).returning(wrong) }
+          expect(message).to include("accepted them but returned")
+        end
+      end
+    end
+
     it "explains an unexpected rejection by naming the violations" do
       message = failure_of do
         expect(users).to accept_params({ user: { name: "Jo" } }).for_action(:create)
