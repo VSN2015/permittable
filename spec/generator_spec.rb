@@ -974,7 +974,7 @@ RSpec.describe Permittable::Generator do
 
   describe ".draft of a contract the model would actually accept" do
     after do
-      %i[gen_blog_posts gen_orders gen_shipments gen_vehicles gen_fleet_cars gen_oddities].each do |table|
+      %i[gen_blog_posts gen_orders gen_shipments gen_vehicles gen_fleet_cars gen_oddities gen_typed_things].each do |table|
         ActiveRecord::Base.connection.drop_table(table, if_exists: true)
       end
     end
@@ -991,6 +991,44 @@ RSpec.describe Permittable::Generator do
     # draft echoes: "0" from the sqlite adapter through Rails 8.0, 0 in 8.1.
     def lock_default
       ActiveRecord::Base.connection.columns(:gen_vehicles).find { |c| c.name == "lock_version" }.default.inspect
+    end
+
+    # The model casts a value through its attribute type, which the attribute
+    # API can set apart from the column's: drafted from the column alone, the
+    # contract rejected what the model accepts.
+    context "with the attribute API over a column of another type" do
+      before do
+        ActiveRecord::Schema.define do
+          create_table :gen_typed_things, force: true do |t|
+            t.text :prefs
+            t.text :settings
+            t.string :amount
+            t.integer :flag
+          end
+        end
+        stub_const("GenTypedThing", Class.new(TestModel) do
+          self.table_name = "gen_typed_things"
+          attribute :prefs, :json
+          attribute :amount, :decimal
+          attribute :flag, :boolean
+          store :settings, accessors: [:theme], coder: JSON
+        end)
+      end
+
+      it "drafts the attribute's type, and a draft that accepts what the model does" do
+        draft = described_class.draft(model: GenTypedThing)
+        expect(draft).to include("optional :prefs, :json", "optional :amount, :decimal", "optional :flag, :boolean")
+
+        klass = load_draft(draft)
+        params = { gen_typed_thing: { prefs: { "a" => 1 }, amount: "1.5", flag: "true" } }
+        expect(violations(klass, params, action: "create")).to eq([])
+      end
+
+      it "leaves a serialized column as a TODO rather than a type" do
+        draft = described_class.draft(model: GenTypedThing)
+        expect(draft).to match(/^\s*# TODO: settings \(serialized\)/)
+        expect(draft).not_to match(/optional :settings/)
+      end
     end
 
     context "with a namespaced model" do

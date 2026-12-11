@@ -597,7 +597,7 @@ module Permittable
     # and a failed enum or default read must not also make `type` or
     # `lock_version` client-writable.
     def draft_column(model, column)
-      DraftColumn.new(name: column.name, type: column.type, null: column.null,
+      DraftColumn.new(name: column.name, type: draft_type(model, column), null: column.null,
                       default_function: column.respond_to?(:default_function) && column.default_function,
                       array: column.respond_to?(:array?) && column.array? == true,
                       array_default: array_default?(column.default),
@@ -605,6 +605,22 @@ module Permittable
                       scale: column.respond_to?(:scale) && column.scale,
                       sensitive: sensitive_role(model, column.name), assigned: assigned?(model, column),
                       **model_facts(model, column))
+    end
+
+    # The type a client's value is cast through: the model's attribute type
+    # (`attribute :prefs, :json` over a text column, `attribute :flag,
+    # :boolean` over an integer one), which is what assignment accepts, not
+    # the column's. :serialized stands for serialize/store, whose Ruby value
+    # (a Hash, an Array) the column's text type does not describe. An
+    # attribute type that is nil or has no contract type (a custom type)
+    # leaves the column's.
+    def draft_type(model, column)
+      return column.type unless model.respond_to?(:type_for_attribute)
+
+      attribute = model.type_for_attribute(column.name)
+      return :serialized if defined?(ActiveRecord::Type::Serialized) && attribute.is_a?(ActiveRecord::Type::Serialized)
+
+      COLUMN_TYPES.key?(attribute.type) ? attribute.type : column.type
     end
 
     # Whether the database or Rails fills the column in, so no client has to
@@ -1169,6 +1185,8 @@ module Permittable
       return "# TODO: #{column.name} #{omitted_note(column)}" if column.sensitive && !column.listed
       return array_column_line(column) if column.array
 
+      return serialized_todo(column) if column.type == :serialized
+
       type = column.enum ? :string : COLUMN_TYPES[column.type]
       return "# TODO: #{column.name} (#{column.type}) has no contract type — #{AS_TEXT_ADVICE}" unless type
       return json_array_todo(column) if type == :json && column.array_default
@@ -1178,6 +1196,14 @@ module Permittable
       line += ", in: #{column.enum}.keys" if column.enum
       notes = [column.default, *column_todos(column)].compact
       notes.empty? ? line : "#{line} # #{notes.join('; ')}"
+    end
+
+    # A column the model reads through `serialize` or `store` holds text, but
+    # the attribute is a Hash or an Array: a :string field would reject the
+    # very value the model takes, so the shape is left for the app to declare.
+    def serialized_todo(column)
+      "# TODO: #{column.name} (serialized) is read through serialize/store, so the model takes a Hash or an " \
+        "Array, not the column's text — declare it by hand: `:json` for an object, `array ..., of:` for a list"
     end
 
     # A PostgreSQL array column (`t.string :tags, array: true`) reports its
