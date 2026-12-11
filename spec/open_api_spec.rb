@@ -1842,6 +1842,19 @@ RSpec.describe Permittable::OpenAPI do
       expect(IntegrationHarness.dispatch(rooted, :index, method: "GET", query: "").status).to eq(400)
     end
 
+    it "refuses an empty required array in the schema, since a query string cannot send one" do
+      listed = query_controller { permit_params(:index) { array :ids, of: :integer, required: true, length: 2..3 } }
+      ids = operation(listed)["parameters"].first
+      expect([ids["name"], ids["schema"]["minItems"]]).to eq(["ids[]", 2])
+      bare = query_controller { permit_params(:index) { array :ids, of: :integer, required: true } }
+      schema = operation(bare)["parameters"].first["schema"]
+      expect(TinyJsonSchema.valid?(schema, [])).to be(false)
+      expect(TinyJsonSchema.valid?(schema, [1])).to be(true)
+      expect(IntegrationHarness.dispatch(bare, :index, method: "GET", query: "").status).to eq(422)
+      optional = query_controller { permit_params(:index) { array :ids, of: :integer } }
+      expect(operation(optional)["parameters"].first["schema"]).not_to have_key("minItems")
+    end
+
     it "keeps today's body, flagged, when a field cannot be a query parameter" do
       klass = controller_class do
         permit_params(:index) do

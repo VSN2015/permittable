@@ -837,7 +837,10 @@ module Permittable
         # A date_select's parts meet a required :date or :datetime, so the
         # parameter named for the key alone is never required.
         required = field[:required] && !Permittable::DATE_PARTS.key?(field[:type])
-        { "name" => name, "in" => "query", "required" => !!required, "schema" => JsonSchema.field(field) }
+        schema = JsonSchema.field(field)
+        # An empty array sends no `name[]` part, which the server answers with 422 (missing).
+        schema = schema.merge("minItems" => [schema["minItems"] || 0, 1].max) if required && field[:kind] == :array
+        { "name" => name, "in" => "query", "required" => !!required, "schema" => schema }
       end
     end
 
