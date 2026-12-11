@@ -826,6 +826,8 @@ module Permittable
 
       if rule[:root]
         schema = JsonSchema.rule(rule)["properties"][rule[:root].to_s]
+        # deepObject serialises {} to nothing, which the server answers with 400 (missing).
+        schema = schema.merge("minProperties" => 1) unless schema.key?("required")
         return [{ "name" => rule[:root].to_s, "in" => "query", "required" => true, "style" => "deepObject",
                   "explode" => true, "schema" => schema }]
       end

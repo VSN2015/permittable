@@ -1818,8 +1818,28 @@ RSpec.describe Permittable::OpenAPI do
       expect(op).not_to have_key("requestBody")
       expect(op["parameters"]).to eq(
         [{ "name" => "filter", "in" => "query", "required" => true, "style" => "deepObject", "explode" => true,
-           "schema" => { "type" => "object", "properties" => { "status" => { "type" => "string" } } } }]
+           "schema" => { "type" => "object", "properties" => { "status" => { "type" => "string" } },
+                         "minProperties" => 1 } }]
       )
+    end
+
+    def query_controller(&declaration)
+      IntegrationHarness.build_controller do
+        include Permittable
+
+        def self.controller_path = "users"
+        class_eval(&declaration)
+        def index = permitted_params && head(:ok)
+      end
+    end
+
+    it "refuses an empty deepObject in the schema, since a query string cannot send one" do
+      rooted = query_controller { permit_params(:index, root: :filter) { optional :status, :string } }
+      schema = operation(rooted)["parameters"].first["schema"]
+      expect(TinyJsonSchema.valid?(schema, {})).to be(false)
+      expect(TinyJsonSchema.valid?(schema, { "status" => "a" })).to be(true)
+      # deepObject serialises {} to nothing: the server sees no `filter`
+      expect(IntegrationHarness.dispatch(rooted, :index, method: "GET", query: "").status).to eq(400)
     end
 
     it "keeps today's body, flagged, when a field cannot be a query parameter" do
