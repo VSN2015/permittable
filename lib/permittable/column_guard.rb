@@ -205,9 +205,15 @@ module Permittable
       # domain type). That is exactly the "no faithful contract type" case
       # this guard documents staying silent for — not a reason to raise
       # NoMethodError out of a controller's class body.
-      return unless column.type
+      #
+      # An `attribute :x, :type` over the column is what casts the value, so
+      # its type is the one compared; a plain column's attribute type is the
+      # column's own.
+      attribute_type = attribute_declared?(klass, target) && klass.attribute_types[target].type
+      actual = attribute_type || column.type
+      return unless actual
 
-      return unless type_mismatch?(declared, column.type)
+      return unless type_mismatch?(declared, actual)
 
       # On an enum, `virtual: true` would be the wrong advice: it switches
       # off the existence check too, and the field IS backed by this column.
@@ -218,6 +224,8 @@ module Permittable
               "Change the contract to match the column, migrate the column to match the contract, " \
                 "or declare the field virtual: true if it is not backed by this column."
             end
+      return raise_attribute_mismatch!(label, klass, field, declared, attribute_type) if attribute_type && attribute_type != column.type
+
       raise ArgumentError,
             "#{label}: '#{field}' is declared :#{declared} but the column is :#{column.type} " \
             "(table: #{klass.table_name}). #{fix}"
@@ -243,6 +251,11 @@ module Permittable
 
       return unless type_mismatch?(declared, actual_type)
 
+      raise_attribute_mismatch!(label, klass, field, declared, actual_type)
+    end
+
+    def raise_attribute_mismatch!(label, klass, field, declared, actual_type)
+      target = resolve_alias(klass, field)
       raise ArgumentError,
             "#{label}: '#{field}' is declared :#{declared} but the attribute is :#{actual_type} " \
             "(attribute :#{target} on #{model_expr(klass)}). Change the contract to match the attribute, " \
