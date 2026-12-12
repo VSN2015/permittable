@@ -95,6 +95,22 @@ RSpec.describe Permittable::Audit do
         expect(described_class.stale(controllers: [posts], routes: routes)).to eq({})
       end
 
+      it "takes the route key or the controller_path in an ignore entry, in the audit and in the generator alike" do
+        %w[admin/posts posts admin/posts#create posts#create].each do |entry|
+          found = described_class.entries(controllers: [Admin::PostsController], routes: routes, ignore: [entry], root: nil)
+          expect(found.map(&:ignored)).to eq([:configured]), entry
+          expect(described_class.unmatched_ignores(found, ignore: [entry])).to eq([]), entry
+          expect(described_class.ignore_reason(Admin::PostsController, "create", ignore: [entry], root: nil)).to eq(:configured), entry
+        end
+      end
+
+      it "names a stale contract by the route key, as the audit rows do" do
+        posts = Admin::PostsController
+        posts.include(Permittable)
+        posts.permit_params(:archive) { required :name, :string }
+        expect(described_class.stale(controllers: [posts], routes: routes)).to eq("admin/posts" => ["archive"])
+      end
+
       it "resolves each route key once, however many controllers and routes there are" do
         stub_const("Admin::OtherController", Class.new(ActionController::Metal))
         classes = [Admin::PostsController, Admin::OtherController, users]

@@ -67,9 +67,11 @@ module Permittable
     # :no_callbacks, :skipped or :conditional — see Audit.inert_reason. `route` identifies the route the
     # path came from (nil for a hand-built descriptor, which is then its own
     # route); see `summary`. `ignored` is why the entry is left out of the
-    # counts — a key of IGNORE_REASONS — or nil when it is audited.
+    # counts — a key of IGNORE_REASONS — or nil when it is audited. `controller`
+    # is the route's key; `aliases` the other names an ignore entry may call the
+    # controller by (see ignore_names).
     Entry = Struct.new(:controller, :action, :verb, :path, :rule, :missing_action, :route, :ignored, :inert, :unaudited,
-                       keyword_init: true) do
+                       :aliases, keyword_init: true) do
       def covered?
         !rule.nil?
       end
@@ -159,6 +161,7 @@ module Permittable
                            resolved: route_key_resolver)
       missing = missing_lookup(controller)
       outside = :outside_root if outside_root?(controller, root)
+      names = ignore_names(controller)
       routed_to(controller, routes, resolved).map do |route|
         key = route[:controller].to_s
         action = route[:action].to_s
@@ -166,7 +169,7 @@ module Permittable
         inert = inert_reason(controller, rule, action)
         Entry.new(controller: key, action: action, verb: route[:verb], path: route[:path],
                   rule: (rule unless inert), missing_action: missing[action], route: route[:route],
-                  ignored: configured_ignore(key, action, ignore) || outside, inert: inert)
+                  ignored: configured_ignore([key, *names], action, ignore) || outside, inert: inert, aliases: names)
       end
     end
 
@@ -258,12 +261,32 @@ module Permittable
     # controller, or "controller#action"), :outside_root, or nil. The
     # generator asks per action; see Generator.targets.
     def ignore_reason(controller, action = nil, ignore: Permittable.audit_ignore, root: app_root)
-      key = OpenAPI.controller_key(controller) || controller.inspect
-      configured_ignore(key, action, ignore) || (:outside_root if outside_root?(controller, root))
+      configured_ignore(ignore_names(controller), action, ignore) || (:outside_root if outside_root?(controller, root))
     end
 
-    def configured_ignore(key, action, ignore)
-      :configured if ignore.include?(key) || (action && ignore.include?("#{key}##{action}"))
+    # `keys` are the names a controller goes by: an ignore entry naming any of
+    # them, or "name#action", applies.
+    def configured_ignore(keys, action, ignore)
+      keys = Array(keys)
+      :configured if keys.any? { |key| ignore.include?(key) || (action && ignore.include?("#{key}##{action}")) }
+    end
+
+    # The names an ignore entry may call a controller by: the route key Rails
+    # dispatches on (the audit's row key, `admin/posts` for
+    # Admin::PostsController) and its controller_path, which a class may
+    # override (`def self.controller_path = "posts"`). Both tools accept either.
+    def ignore_names(controller)
+      [route_key_for(controller), OpenAPI.controller_key(controller) || controller.inspect].uniq
+    end
+
+    # The key a route names `controller` by: its class name, the inverse of the
+    # constantize Rails does, else its controller_path (an anonymous class, or
+    # a stand-in whose name says nothing).
+    def route_key_for(controller)
+      name = controller.respond_to?(:name) ? controller.name : nil
+      return name.delete_suffix("Controller").underscore if name&.end_with?("Controller")
+
+      OpenAPI.controller_key(controller) || controller.inspect
     end
 
     # The ignore entries no routed action answers to — a controller that is
@@ -274,7 +297,9 @@ module Permittable
     def unmatched_ignores(entries, ignore: Permittable.audit_ignore)
       ignore.reject do |item|
         key, action = item.split("#", 2)
-        entries.any? { |entry| entry.controller == key && (action.nil? || entry.action == action) }
+        entries.any? do |entry|
+          ([entry.controller] + Array(entry.aliases)).include?(key) && (action.nil? || entry.action == action)
+        end
       end
     end
 
@@ -483,7 +508,7 @@ module Permittable
         left = rule[:actions].reject { |action| holders.any? { |controller| reaches[controller][action] } }
         next if left.empty?
 
-        key = OpenAPI.controller_key(declarer) || declarer.inspect
+        key = route_key_for(declarer)
         found[key] = (found.fetch(key, []) + left).uniq
       end
     end
