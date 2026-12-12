@@ -1878,6 +1878,8 @@ RSpec.describe Permittable::OpenAPI do
       expect(TinyJsonSchema.valid?(schema, [])).to be(false)
       expect(TinyJsonSchema.valid?(schema, [1])).to be(true)
       expect(IntegrationHarness.dispatch(bare, :index, method: "GET", query: "").status).to eq(422)
+      none = query_controller { permit_params(:index) { array :ids, of: :integer, required: true, length: 0..0 } }
+      expect(operation(none)["parameters"].first["schema"]).not_to include("minItems" => 1)
       optional = query_controller { permit_params(:index) { array :ids, of: :integer } }
       expect(operation(optional)["parameters"].first["schema"]).not_to have_key("minItems")
     end

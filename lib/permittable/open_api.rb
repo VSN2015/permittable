@@ -854,8 +854,10 @@ module Permittable
         # parameter named for the key alone is never required.
         required = field[:required] && !Permittable::DATE_PARTS.key?(field[:type])
         schema = JsonSchema.field(field)
-        # An empty array sends no `name[]` part, which the server answers with 422 (missing).
-        schema = schema.merge("minItems" => [schema["minItems"] || 0, 1].max) if required && field[:kind] == :array
+        # A form/explode client sends nothing for [], which the server answers with 422 (missing).
+        if required && field[:kind] == :array && schema["maxItems"] != 0
+          schema = schema.merge("minItems" => [schema["minItems"] || 0, 1].max)
+        end
         { "name" => name, "in" => "query", "required" => !!required, "schema" => schema }
       end
     end
