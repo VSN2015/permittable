@@ -259,7 +259,8 @@ module Permittable
     # the keys (`exempt`, see exempt_keys) the runtime exempts at the top level.
     def form_schema(json_schema, rule, exempt)
       root = rule[:root] && rule[:root].to_s
-      form = { properties: {}, patterns: {}, required: [], groups: {}, strict: rule[:unknown] == :error }
+      form = { properties: {}, patterns: {}, required: [], groups: {}, clauses: [], dependent: {},
+               strict: rule[:unknown] == :error }
       flatten_form(json_schema, [], true, form, skip_group: root)
       if form[:strict] && root
         form[:patterns]["^(?!#{form_escape(root)}(?:\\[|$))"] = {}
@@ -270,6 +271,8 @@ module Permittable
       schema["patternProperties"] = form[:patterns] unless form[:patterns].empty?
       schema["additionalProperties"] = false if form[:strict]
       schema["required"] = form[:required] unless form[:required].empty?
+      schema["dependentRequired"] = form[:dependent] unless form[:dependent].empty?
+      form[:clauses].one? ? schema.merge!(form[:clauses].first) : (schema["allOf"] = form[:clauses] if form[:clauses].any?)
       schema["x-permittable-form-groups"] = form[:groups] unless form[:groups].empty?
       schema["x-permittable-finalize"] = true if rule[:finalize]
       schema
@@ -285,8 +288,12 @@ module Permittable
     def flatten_form(schema, path, required, form, skip_group: nil)
       if form_container?(schema, "object")
         form_group!(schema, path, required, form, skip_group)
+        # A nullable container may be sent as null, which sends none of its parts.
+        present = required && !Array(schema["type"]).include?("null")
+        form_clauses!(schema, path, present, form)
+        form_null_clause!(schema, path, form, skip_group) if required && !present
         schema["properties"].each do |key, child|
-          flatten_form(child, path + [key], required && schema.fetch("required", []).include?(key), form,
+          flatten_form(child, path + [key], present && schema.fetch("required", []).include?(key), form,
                        skip_group: skip_group)
         end
       elsif form_container?(schema, "array") && form_container?(schema["items"], "object")
@@ -299,6 +306,50 @@ module Permittable
         end
         form[:patterns]["#{form_pattern(path).delete_suffix('$')}\\["] = {} if form[:strict] && form_opaque?(schema)
         form_leaf!(schema, path, required, form)
+      end
+    end
+
+    # A required nullable container is met by its null part (`a=""`) or by the
+    # parts it requires when it is not null; flat `required` can say neither,
+    # so an anyOf does. A nullable container nested in it may be null too, so
+    # its parts are not among those required, and it gets no clause of its own
+    # (that would need an `if`); the same goes for one inside an array's element.
+    def form_null_clause!(schema, path, form, skip_group)
+      return if path.empty? || path.include?(:index)
+
+      inner = form.merge(properties: {}, patterns: {}, required: [], groups: {}, clauses: [], dependent: {})
+      flatten_form(schema.merge("type" => "object"), path, true, inner, skip_group: skip_group)
+      return if inner[:required].empty?
+
+      form[:clauses] << { "anyOf" => [{ "required" => [form_name(path)] }, { "required" => inner[:required] }] }
+    end
+
+    # The date_select clauses (see JsonSchema.date_parts_clauses!) of a
+    # container that is always there, under the flat part names. Inside an
+    # array's element or behind an optional or nullable container they
+    # would need a condition a flat body cannot state, so they stay off.
+    def form_clauses!(schema, path, present, form)
+      return unless present && !path.include?(:index)
+
+      renamed = form_rename(schema.slice("anyOf", "allOf", "not", "dependentRequired"), path)
+      form[:dependent].merge!(renamed.delete("dependentRequired") || {})
+      form[:clauses].concat(renamed["allOf"] || renamed.map { |key, clause| { key => clause } })
+    end
+
+    def form_rename(node, path)
+      case node
+      when Array then node.map { |item| form_rename(item, path) }
+      when Hash
+        node.to_h do |key, value|
+          renamed = case key
+                    when "dependentRequired"
+                      value.to_h { |k, v| [form_name(path + [k]), v.map { |n| form_name(path + [n]) }] }
+                    when "required" then value.map { |n| form_name(path + [n]) }
+                    else form_rename(value, path)
+                    end
+          [key, renamed]
+        end
+      else node
       end
     end
 
@@ -446,14 +497,15 @@ module Permittable
       slots = []
       # An unaudited route (see route_target) names no operation.
       routes, shadows = collapse_shapes(routes&.reject { |route| route[:unaudited] })
-      targets = route_targets(routes)
+      targets = route_targets(routes, controllers)
+      routing = RouteIndex.new(targets, targets.keys.filter_map { |owner, _| owner if owner.is_a?(Class) }.to_set)
       # A class listed twice would find every slot its first pass claimed and
       # land under x-permittable-controllers, colliding with itself there.
       controllers.uniq(&:object_id).each do |controller|
         operations = operations_for(controller)
         next if operations.empty?
 
-        slots.concat(place_operations(controller, operations, targets, paths, unrouted))
+        slots.concat(place_operations(controller, operations, routing, paths, unrouted))
       end
       note_shadows(paths, shadows)
       assign_unique_operation_ids(slots)
@@ -473,6 +525,10 @@ module Permittable
     # operationId; `owner` the [controller key, action] it documents.
     OperationSlot = Struct.new(:holder, :field, :verb, :id, :owner, :path)
 
+    # `targets` is route_targets' result; `claimed` the listed classes some
+    # route's key names, which are matched by that and never by controller_path.
+    RouteIndex = Struct.new(:targets, :claimed)
+
     # { [controller, action] => [[path, verb, template], ...] }, in route
     # order. Built once, with each verb normalised once: matching every
     # operation against every route made placement quadratic in the size of
@@ -487,11 +543,14 @@ module Permittable
     # for eight, and any other key makes the whole document invalid. A route
     # on such a verb places nothing; an operation reached by no other route
     # lands under x-permittable-controllers, as an unrouted one does.
-    def route_targets(routes)
+    def route_targets(routes, controllers = [])
       return {} if routes.nil?
 
+      resolved = {}
+      controllers = controllers.to_set
+
       routes.select { |route| OPENAPI_VERBS.include?(verb_of(route)) }
-            .group_by { |route| [route[:controller].to_s, route[:action].to_s] }
+            .group_by { |route| [route_owner(route[:controller].to_s, controllers, resolved), route[:action].to_s] }
             .transform_values do |matching|
               matching.group_by { |route| [route[:path], verb_of(route), route[:template]] }.map do |slot, same|
                 # Several routes can reach one slot (a constrained one ahead
@@ -500,6 +559,19 @@ module Permittable
                 [*slot, same.map { |route| Array(route[:defaults]) }.reduce(:&)]
               end
             end
+    end
+
+    # Rails dispatches a route to the class its `controller:` key names
+    # (`admin/posts` is Admin::PostsController), whatever that class's own
+    # controller_path says. So a route whose key resolves to one of
+    # `controllers` belongs to that class, and any other key stays the string
+    # it is, which place_operations matches to a controller_path only for a
+    # class no route reaches by its name (a hand-built descriptor, an
+    # anonymous class). Two classes sharing a controller_path keep their own
+    # routes this way, and a class never claims the route of an unlisted one.
+    def route_owner(key, controllers, resolved)
+      klass = resolved.fetch(key) { resolved[key] = routed_controller(key) }
+      controllers.include?(klass) ? klass : key
     end
 
     # The fixed fields of an OpenAPI 3.1 Path Item that hold an operation.
@@ -581,7 +653,7 @@ module Permittable
     # Places every operation and returns the slots it filled, for
     # assign_unique_operation_ids, which ranks them by what they are: the
     # order they are returned in names nothing.
-    def place_operations(controller, operations, targets, paths, unrouted)
+    def place_operations(controller, operations, routing, paths, unrouted)
       key = controller_key(controller) || controller.inspect
       operations.each_with_object([]) do |(action, operation), slots|
         owner = [key, action]
@@ -593,7 +665,9 @@ module Permittable
         # of it answers (see drop_shadowed), so a claimed slot comes from a
         # route behind a constrained one, from two route lists concatenated,
         # or from hand-built descriptors.
-        free = action == "*" ? [] : targets.fetch(owner, []).reject { |path, verb| paths.dig(path, verb) }
+        routed = routing.targets[[controller, action]] ||
+                 (routing.claimed.include?(controller) ? nil : routing.targets[owner]) || []
+        free = action == "*" ? [] : routed.reject { |path, verb| paths.dig(path, verb) }
         if free.empty?
           holder = (unrouted[key] ||= {})
           slots << OperationSlot.new(holder, action, nil, operation["operationId"], owner) unless holder.key?(action)
@@ -791,6 +865,8 @@ module Permittable
 
       if rule[:root]
         schema = JsonSchema.rule(rule)["properties"][rule[:root].to_s]
+        # deepObject serialises {} to nothing, which the server answers with 400 (missing).
+        schema = schema.merge("minProperties" => 1) unless schema.key?("required")
         return [{ "name" => rule[:root].to_s, "in" => "query", "required" => true, "style" => "deepObject",
                   "explode" => true, "schema" => schema }]
       end
@@ -800,7 +876,12 @@ module Permittable
         # A date_select's parts meet a required :date or :datetime, so the
         # parameter named for the key alone is never required.
         required = field[:required] && !Permittable::DATE_PARTS.key?(field[:type])
-        { "name" => name, "in" => "query", "required" => !!required, "schema" => JsonSchema.field(field) }
+        schema = JsonSchema.field(field)
+        # A form/explode client sends nothing for [], which the server answers with 422 (missing).
+        if required && field[:kind] == :array && schema["maxItems"] != 0
+          schema = schema.merge("minItems" => [schema["minItems"] || 0, 1].max)
+        end
+        { "name" => name, "in" => "query", "required" => !!required, "schema" => schema }
       end
     end
 
