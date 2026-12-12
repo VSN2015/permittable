@@ -104,6 +104,21 @@ RSpec.describe Permittable::Audit do
         end
       end
 
+      # "posts" is another controller's route key here, so the entry names that
+      # one: it must not also silence Admin::PostsController's uncovered row.
+      it "does not let the controller_path silence a row when it is another controller's route key" do
+        stub_const("PostsController", Class.new(ActionController::Metal) { def create = head(:created) })
+        both = routes + [{ controller: "posts", action: "create", verb: "post", path: "/posts" }]
+        classes = [PostsController, Admin::PostsController]
+        found = described_class.entries(controllers: classes, routes: both, ignore: ["posts"], root: nil)
+        expect(found.map { |e| [e.controller, e.ignored] }).to eq([["admin/posts", nil], ["posts", :configured]])
+        expect(described_class.summary(found)[:uncovered_with_body]).to eq(1)
+        expect(described_class.unmatched_ignores(found, ignore: ["posts"])).to eq([])
+        taken = described_class.taken_keys(classes, both)
+        expect(described_class.ignore_reason(Admin::PostsController, "create", ignore: ["posts"], root: nil, taken: taken)).to be_nil
+        expect(Permittable::Generator.targets(classes, ignore: ["posts"], root: nil).keys).to eq([Admin::PostsController])
+      end
+
       it "names a stale contract by the route key, as the audit rows do" do
         posts = Admin::PostsController
         posts.include(Permittable)

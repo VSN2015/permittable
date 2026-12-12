@@ -125,8 +125,11 @@ module Permittable
     def entries(controllers:, routes:, ignore: Permittable.audit_ignore, root: app_root)
       routes = routes.to_a
       resolved = route_key_resolver
-      (controllers.flat_map { |c| controller_entries(c, routes, ignore: ignore, root: root, resolved: resolved) } +
-        unaudited_entries(routes, ignore))
+      taken = taken_keys(controllers, routes)
+      own = controllers.flat_map do |c|
+        controller_entries(c, routes, ignore: ignore, root: root, resolved: resolved, taken: taken)
+      end
+      (own + unaudited_entries(routes, ignore))
         .sort_by { |entry| [entry.controller, entry.path, entry.verb.to_s] }
     end
 
@@ -158,10 +161,10 @@ module Permittable
     # names ActiveStorage, which the default already covers. The location is
     # looked up once per controller, not once per route.
     def controller_entries(controller, routes, ignore: Permittable.audit_ignore, root: app_root,
-                           resolved: route_key_resolver)
+                           resolved: route_key_resolver, taken: [])
       missing = missing_lookup(controller)
       outside = :outside_root if outside_root?(controller, root)
-      names = ignore_names(controller)
+      names = ignore_names(controller, taken)
       routed_to(controller, routes, resolved).map do |route|
         key = route[:controller].to_s
         action = route[:action].to_s
@@ -260,8 +263,10 @@ module Permittable
     # of permittable:generate: :configured (Permittable.audit_ignore names the
     # controller, or "controller#action"), :outside_root, or nil. The
     # generator asks per action; see Generator.targets.
-    def ignore_reason(controller, action = nil, ignore: Permittable.audit_ignore, root: app_root)
-      configured_ignore(ignore_names(controller), action, ignore) || (:outside_root if outside_root?(controller, root))
+    # `taken` is the route keys the app already uses (see taken_keys).
+    def ignore_reason(controller, action = nil, ignore: Permittable.audit_ignore, root: app_root, taken: [])
+      configured_ignore(ignore_names(controller, taken), action, ignore) ||
+        (:outside_root if outside_root?(controller, root))
     end
 
     # `keys` are the names a controller goes by: an ignore entry naming any of
@@ -274,14 +279,27 @@ module Permittable
     # The names an ignore entry may call a controller by: the route key Rails
     # dispatches on (the audit's row key, `admin/posts` for
     # Admin::PostsController) and its controller_path, which a class may
-    # override (`def self.controller_path = "posts"`). Both tools accept either.
-    def ignore_names(controller)
-      [route_key_for(controller), OpenAPI.controller_key(controller) || controller.inspect].uniq
+    # override (`def self.controller_path = "posts"`). Both tools accept either,
+    # except a controller_path that is the route key of another controller
+    # (`taken`): that entry names the other one, so it must not also silence
+    # this one.
+    def ignore_names(controller, taken = [])
+      path = OpenAPI.controller_key(controller) || controller.inspect
+      [route_key_for(controller), (path unless taken.include?(path))].compact.uniq
+    end
+
+    # The route keys of the app: those its routes name and those its
+    # controllers answer to.
+    def taken_keys(controllers, routes)
+      routes.to_set { |route| route[:controller].to_s }.merge(controllers.map { |c| route_key_for(c) })
     end
 
     # The key a route names `controller` by: its class name, the inverse of the
     # constantize Rails does, else its controller_path (an anonymous class, or
-    # a stand-in whose name says nothing).
+    # a stand-in whose name says nothing). A route that reaches the class by
+    # its overridden path while its key does not constantize is the one case
+    # where this differs from that row's key; such a class is stale-named by
+    # its class, which is also where the fix is made.
     def route_key_for(controller)
       name = controller.respond_to?(:name) ? controller.name : nil
       return name.delete_suffix("Controller").underscore if name&.end_with?("Controller")

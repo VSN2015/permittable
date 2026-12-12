@@ -428,12 +428,13 @@ module Permittable
     # controller to the task drafts it regardless (see named_target), the way
     # it drafts a covered one.
     def targets(controllers, ignore: Permittable.audit_ignore, root: Audit.app_root)
+      taken = Audit.taken_keys(controllers, [])
       controllers.each_with_object({}) do |controller, found|
         next if controller.respond_to?(:permittable_contracts) && controller.permittable_contracts.any?
 
         undefined = undefined_actions(controller)
         skipped = DEFAULT_ACTIONS.select do |action|
-          Audit.ignore_reason(controller, action, ignore: ignore, root: root) || undefined.include?(action)
+          Audit.ignore_reason(controller, action, ignore: ignore, root: root, taken: taken) || undefined.include?(action)
         end
         found[controller] = skipped unless skipped == DEFAULT_ACTIONS
       end
