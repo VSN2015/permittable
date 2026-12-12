@@ -689,6 +689,33 @@ RSpec.describe Permittable::OpenAPI do
         expect(IntegrationHarness.dispatch(controller, :create, method: "POST", multipart: sent).status).to eq(200)
       end
 
+      it "still asks for a required nullable container: its null part, or the parts it requires" do
+        controller = form_controller do
+          permit_params :create do
+            required :doc, :file
+            required :a, nullable: true do
+              required(:b) { required :c, :string }
+              optional :e, :string
+              required :n, nullable: true do
+                required :m, :string
+              end
+            end
+          end
+        end
+        schema = form_schema_of(controller)
+        doc = ["doc", "x", "d.txt"]
+        verdicts = {
+          "omitted" => [[doc], 422], "only an optional part" => [[doc, %w[a[e] z]], 422],
+          "null" => [[doc, ["a", ""]], 200], "only a nested null" => [[doc, ["a[n]", ""]], 422],
+          "its required parts and a nested null" => [[doc, ["a[b][c]", "1"], ["a[n]", ""]], 200]
+        }
+        verdicts.each do |label, (parts, status)|
+          body = parts.to_h { |name, value, _| [name, value] }
+          result = IntegrationHarness.dispatch(controller, :create, method: "POST", multipart: parts)
+          expect([label, TinyJsonSchema.valid?(schema, body), result.status]).to eq([label, status == 200, status])
+        end
+      end
+
       it "carries a date field's clauses over under the flat part names, as the runtime enforces them" do
         controller = form_controller do
           permit_params :create, root: :user, unknown: :error do

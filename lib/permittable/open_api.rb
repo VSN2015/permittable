@@ -291,6 +291,7 @@ module Permittable
         # A nullable container may be sent as null, which sends none of its parts.
         present = required && !Array(schema["type"]).include?("null")
         form_clauses!(schema, path, present, form)
+        form_null_clause!(schema, path, form, skip_group) if required && !present
         schema["properties"].each do |key, child|
           flatten_form(child, path + [key], present && schema.fetch("required", []).include?(key), form,
                        skip_group: skip_group)
@@ -306,6 +307,21 @@ module Permittable
         form[:patterns]["#{form_pattern(path).delete_suffix('$')}\\["] = {} if form[:strict] && form_opaque?(schema)
         form_leaf!(schema, path, required, form)
       end
+    end
+
+    # A required nullable container is met by its null part (`a=""`) or by the
+    # parts it requires when it is not null; flat `required` can say neither,
+    # so an anyOf does. A nullable container nested in it may be null too, so
+    # its parts are not among those required, and it gets no clause of its own
+    # (that would need an `if`); the same goes for one inside an array's element.
+    def form_null_clause!(schema, path, form, skip_group)
+      return if path.empty? || path.include?(:index)
+
+      inner = form.merge(properties: {}, patterns: {}, required: [], groups: {}, clauses: [], dependent: {})
+      flatten_form(schema.merge("type" => "object"), path, true, inner, skip_group: skip_group)
+      return if inner[:required].empty?
+
+      form[:clauses] << { "anyOf" => [{ "required" => [form_name(path)] }, { "required" => inner[:required] }] }
     end
 
     # The date_select clauses (see JsonSchema.date_parts_clauses!) of a
