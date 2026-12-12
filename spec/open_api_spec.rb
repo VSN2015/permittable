@@ -12,6 +12,17 @@ RSpec.describe Permittable::OpenAPI do
     end
   end
 
+  # A real controller class for a contract, which Rails can route to and
+  # name from a route's `controller:` key (stub_const it as that class).
+  def routed_controller_class(path, &declaration)
+    IntegrationHarness.build_controller do
+      include Permittable
+
+      define_singleton_method(:controller_path) { path }
+      class_eval(&declaration)
+    end
+  end
+
   # A real route set drawn from a routes.rb-style block, in the shape
   # rails_routes reads: the overlap bugs lived in what Rails generates.
   def rails_app(&draw)
@@ -1368,6 +1379,16 @@ RSpec.describe Permittable::OpenAPI do
         expect(params_at(doc, "/admin/posts")).to eq(["from_admin"])
       end
 
+      it "does not document a route Rails dispatches to an unlisted class with a listed class's contract" do
+        admin = pathed("posts", :from_admin)
+        stub_const("Admin::PostsController", admin)
+        stub_const("PostsController", IntegrationHarness.build_controller { def index; end })
+        doc = exported([admin]) { resources :posts, only: :index }
+
+        expect(doc["paths"]).to eq({})
+        expect(doc["x-permittable-controllers"]["posts"].keys).to eq(["index"])
+      end
+
       it "does not claim the route of an unlisted class named like its controller_path, whatever the route key" do
         zap = pathed("foo", :from_zap)
         stub_const("ZapController", zap)
@@ -1769,14 +1790,14 @@ RSpec.describe Permittable::OpenAPI do
         described_class.rails_routes(Struct.new(:routes).new(route_set))
       end
 
-      before do
-        stub_const("HomeController", Class.new(ActionController::Metal))
-        stub_const("PagesController", Class.new(ActionController::Metal))
+      let(:home) { routed_controller_class("home") { permit_params(:index) { optional :page, :integer } } }
+      let(:pages) do
+        routed_controller_class("pages") { permit_params(:show, :create) { optional :page, :integer } }
       end
 
-      let(:home) { controller_class(path: "home") { permit_params(:index) { optional :page, :integer } } }
-      let(:pages) do
-        controller_class(path: "pages") { permit_params(:show, :create) { optional :page, :integer } }
+      before do
+        stub_const("HomeController", home)
+        stub_const("PagesController", pages)
       end
 
       # pages is passed first: the route set, not the controller list,
@@ -2280,7 +2301,8 @@ RSpec.describe Permittable::OpenAPI do
           expect(descriptors.to_h { |r| [r[:path], r[:shadows]] })
             .to eq("/x" => nil, "/x/{a}" => ["/x/{b}"], "/x/{a}/{b}" => nil)
 
-          klass = controller_class(path: "x") { permit_params(:y) { optional :page, :integer } }
+          klass = routed_controller_class("x") { permit_params(:y) { optional :page, :integer } }
+          stub_const("XController", klass)
           doc = described_class.document(controllers: [klass], routes: descriptors)
           expect(doc["paths"]["/x/{a}"]["get"]["x-permittable-shadows"])
             .to eq([{ "path" => "/x/{b}", "controller" => "x", "action" => "y" }])

@@ -497,7 +497,7 @@ module Permittable
       slots = []
       # An unaudited route (see route_target) names no operation.
       routes, shadows = collapse_shapes(routes&.reject { |route| route[:unaudited] })
-      targets = route_targets(routes, controllers)
+      targets = route_targets(routes)
       routing = RouteIndex.new(targets, targets.keys.filter_map { |owner, _| owner if owner.is_a?(Class) }.to_set)
       # A class listed twice would find every slot its first pass claimed and
       # land under x-permittable-controllers, colliding with itself there.
@@ -543,14 +543,12 @@ module Permittable
     # for eight, and any other key makes the whole document invalid. A route
     # on such a verb places nothing; an operation reached by no other route
     # lands under x-permittable-controllers, as an unrouted one does.
-    def route_targets(routes, controllers = [])
+    def route_targets(routes)
       return {} if routes.nil?
 
       resolved = {}
-      controllers = controllers.to_set
-
       routes.select { |route| OPENAPI_VERBS.include?(verb_of(route)) }
-            .group_by { |route| [route_owner(route[:controller].to_s, controllers, resolved), route[:action].to_s] }
+            .group_by { |route| [route_owner(route[:controller].to_s, resolved), route[:action].to_s] }
             .transform_values do |matching|
               matching.group_by { |route| [route[:path], verb_of(route), route[:template]] }.map do |slot, same|
                 # Several routes can reach one slot (a constrained one ahead
@@ -563,15 +561,14 @@ module Permittable
 
     # Rails dispatches a route to the class its `controller:` key names
     # (`admin/posts` is Admin::PostsController), whatever that class's own
-    # controller_path says. So a route whose key resolves to one of
-    # `controllers` belongs to that class, and any other key stays the string
-    # it is, which place_operations matches to a controller_path only for a
-    # class no route reaches by its name (a hand-built descriptor, an
+    # controller_path says. So a route whose key resolves to a class belongs
+    # to that class, listed or not, and a key that resolves to none stays the
+    # string it is, which place_operations matches to a controller_path only
+    # for a class no route reaches by its name (a hand-built descriptor, an
     # anonymous class). Two classes sharing a controller_path keep their own
-    # routes this way, and a class never claims the route of an unlisted one.
-    def route_owner(key, controllers, resolved)
-      klass = resolved.fetch(key) { resolved[key] = routed_controller(key) }
-      controllers.include?(klass) ? klass : key
+    # routes this way, and a class never claims the route of another one.
+    def route_owner(key, resolved)
+      resolved.fetch(key) { resolved[key] = routed_controller(key) || key }
     end
 
     # The fixed fields of an OpenAPI 3.1 Path Item that hold an operation.
