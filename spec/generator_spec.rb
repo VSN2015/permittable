@@ -1033,6 +1033,13 @@ RSpec.describe Permittable::Generator do
         expect(violations(klass, params, action: "create")).to eq([])
       end
 
+      it "drafts what loads under check_column_types, which compares the attribute's type" do
+        Permittable.check_column_types = true
+        expect { load_draft(described_class.draft(model: GenTypedThing)) }.not_to raise_error
+      ensure
+        Permittable.check_column_types = false
+      end
+
       it "leaves a serialized column as a TODO rather than a type" do
         draft = described_class.draft(model: GenTypedThing)
         expect(draft).to match(/^\s*# TODO: settings \(serialized\)/)
