@@ -496,15 +496,16 @@ module Permittable
       unrouted = {}
       slots = []
       # An unaudited route (see route_target) names no operation.
-      routes, shadows = collapse_shapes(route_keys_by_class(routes&.reject { |route| route[:unaudited] }, controllers))
-      targets = route_targets(routes)
+      routes, shadows = collapse_shapes(routes&.reject { |route| route[:unaudited] })
+      targets = route_targets(routes, controllers)
+      routing = RouteIndex.new(targets, targets.keys.filter_map { |owner, _| owner if owner.is_a?(Class) }.to_set)
       # A class listed twice would find every slot its first pass claimed and
       # land under x-permittable-controllers, colliding with itself there.
       controllers.uniq(&:object_id).each do |controller|
         operations = operations_for(controller)
         next if operations.empty?
 
-        slots.concat(place_operations(controller, operations, targets, paths, unrouted))
+        slots.concat(place_operations(controller, operations, routing, paths, unrouted))
       end
       note_shadows(paths, shadows)
       assign_unique_operation_ids(slots)
@@ -524,6 +525,10 @@ module Permittable
     # operationId; `owner` the [controller key, action] it documents.
     OperationSlot = Struct.new(:holder, :field, :verb, :id, :owner, :path)
 
+    # `targets` is route_targets' result; `claimed` the listed classes some
+    # route's key names, which are matched by that and never by controller_path.
+    RouteIndex = Struct.new(:targets, :claimed)
+
     # { [controller, action] => [[path, verb, template], ...] }, in route
     # order. Built once, with each verb normalised once: matching every
     # operation against every route made placement quadratic in the size of
@@ -538,11 +543,14 @@ module Permittable
     # for eight, and any other key makes the whole document invalid. A route
     # on such a verb places nothing; an operation reached by no other route
     # lands under x-permittable-controllers, as an unrouted one does.
-    def route_targets(routes)
+    def route_targets(routes, controllers = [])
       return {} if routes.nil?
 
+      resolved = {}
+      controllers = controllers.to_set
+
       routes.select { |route| OPENAPI_VERBS.include?(verb_of(route)) }
-            .group_by { |route| [route[:controller].to_s, route[:action].to_s] }
+            .group_by { |route| [route_owner(route[:controller].to_s, controllers, resolved), route[:action].to_s] }
             .transform_values do |matching|
               matching.group_by { |route| [route[:path], verb_of(route), route[:template]] }.map do |slot, same|
                 # Several routes can reach one slot (a constrained one ahead
@@ -555,16 +563,15 @@ module Permittable
 
     # Rails dispatches a route to the class its `controller:` key names
     # (`admin/posts` is Admin::PostsController), whatever that class's own
-    # controller_path says. A route whose key resolves to one of
-    # `controllers` is renamed to that class's controller_path, which is how
-    # operations are matched to routes; a key that resolves to no listed
-    # class (a hand-built descriptor, an anonymous class) is left as given.
-    def route_keys_by_class(routes, controllers)
-      return routes if routes.nil?
-
-      paths = controllers.to_h { |controller| [controller, controller_key(controller)] }
-      resolved = Hash.new { |cache, key| cache[key] = paths[routed_controller(key)] || key }
-      routes.map { |route| route.merge(controller: resolved[route[:controller]]) }
+    # controller_path says. So a route whose key resolves to one of
+    # `controllers` belongs to that class, and any other key stays the string
+    # it is, which place_operations matches to a controller_path only for a
+    # class no route reaches by its name (a hand-built descriptor, an
+    # anonymous class). Two classes sharing a controller_path keep their own
+    # routes this way, and a class never claims the route of an unlisted one.
+    def route_owner(key, controllers, resolved)
+      klass = resolved.fetch(key) { resolved[key] = routed_controller(key) }
+      controllers.include?(klass) ? klass : key
     end
 
     # The fixed fields of an OpenAPI 3.1 Path Item that hold an operation.
@@ -646,7 +653,7 @@ module Permittable
     # Places every operation and returns the slots it filled, for
     # assign_unique_operation_ids, which ranks them by what they are: the
     # order they are returned in names nothing.
-    def place_operations(controller, operations, targets, paths, unrouted)
+    def place_operations(controller, operations, routing, paths, unrouted)
       key = controller_key(controller) || controller.inspect
       operations.each_with_object([]) do |(action, operation), slots|
         owner = [key, action]
@@ -658,7 +665,9 @@ module Permittable
         # of it answers (see drop_shadowed), so a claimed slot comes from a
         # route behind a constrained one, from two route lists concatenated,
         # or from hand-built descriptors.
-        free = action == "*" ? [] : targets.fetch(owner, []).reject { |path, verb| paths.dig(path, verb) }
+        routed = routing.targets[[controller, action]] ||
+                 (routing.claimed.include?(controller) ? nil : routing.targets[owner]) || []
+        free = action == "*" ? [] : routed.reject { |path, verb| paths.dig(path, verb) }
         if free.empty?
           holder = (unrouted[key] ||= {})
           slots << OperationSlot.new(holder, action, nil, operation["operationId"], owner) unless holder.key?(action)

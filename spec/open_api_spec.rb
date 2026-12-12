@@ -1339,6 +1339,77 @@ RSpec.describe Permittable::OpenAPI do
       expect(doc).not_to have_key("x-permittable-controllers")
     end
 
+    context "with controllers whose controller_path is another class's route key" do
+      def pathed(path, field)
+        IntegrationHarness.build_controller do
+          include Permittable
+
+          define_singleton_method(:controller_path) { path }
+          permit_params(:index) { optional field, :integer }
+        end
+      end
+
+      def exported(controllers, &draw)
+        described_class.document(controllers: controllers, routes: described_class.rails_routes(rails_app(&draw)))
+      end
+
+      def params_at(doc, path) = doc["paths"][path]["get"]["parameters"].map { |p| p["name"] }
+
+      it "does not claim the route of an unlisted class that its own controller_path names" do
+        admin = pathed("posts", :from_admin)
+        stub_const("Admin::PostsController", admin)
+        stub_const("PostsController", pathed("posts", :from_plain))
+        doc = exported([admin]) do
+          namespace(:admin) { resources :posts, only: :index }
+          resources :posts, only: :index
+        end
+
+        expect(doc["paths"].keys).to eq(["/admin/posts"])
+        expect(params_at(doc, "/admin/posts")).to eq(["from_admin"])
+      end
+
+      it "does not claim the route of an unlisted class named like its controller_path, whatever the route key" do
+        zap = pathed("foo", :from_zap)
+        stub_const("ZapController", zap)
+        stub_const("FooController", pathed("x", :from_foo))
+        doc = exported([zap]) do
+          get "foo", to: "foo#index"
+          get "zap", to: "zap#index"
+        end
+
+        expect(doc["paths"].keys).to eq(["/zap"])
+      end
+
+      it "gives each of two listed classes sharing a controller_path its own route" do
+        admin = pathed("posts", :from_admin)
+        plain = pathed("posts", :from_plain)
+        stub_const("Admin::PostsController", admin)
+        stub_const("PostsController", plain)
+        [[admin, plain], [plain, admin]].each do |listed|
+          doc = exported(listed) do
+            namespace(:admin) { resources :posts, only: :index }
+            resources :posts, only: :index
+          end
+          expect([params_at(doc, "/admin/posts"), params_at(doc, "/posts")]).to eq([["from_admin"], ["from_plain"]])
+        end
+      end
+
+      it "reports a shadowed route under the key the route was written with" do
+        admin = pathed("posts", :from_admin)
+        stub_const("Admin::PostsController", admin)
+        home = pathed("home", :from_home)
+        stub_const("HomeController", home)
+        doc = exported([admin, home]) do
+          scope("(:locale)") do
+            root to: "home#index"
+            get ":slug", to: "admin/posts#index"
+          end
+        end
+        shadows = doc["paths"].values.flat_map(&:values).filter_map { |operation| operation["x-permittable-shadows"] }
+        expect(shadows.flatten.map { |entry| entry["controller"] }).to eq(["admin/posts"])
+      end
+    end
+
     # OpenAPI requires operationId to be unique across the document, and
     # generated clients name their methods after it. `resources` routes
     # update as PATCH and PUT, and `admin/users` and `admin_users` fold to
