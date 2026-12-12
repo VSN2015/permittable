@@ -496,7 +496,7 @@ module Permittable
       unrouted = {}
       slots = []
       # An unaudited route (see route_target) names no operation.
-      routes, shadows = collapse_shapes(routes&.reject { |route| route[:unaudited] })
+      routes, shadows = collapse_shapes(route_keys_by_class(routes&.reject { |route| route[:unaudited] }, controllers))
       targets = route_targets(routes)
       # A class listed twice would find every slot its first pass claimed and
       # land under x-permittable-controllers, colliding with itself there.
@@ -551,6 +551,20 @@ module Permittable
                 [*slot, same.map { |route| Array(route[:defaults]) }.reduce(:&)]
               end
             end
+    end
+
+    # Rails dispatches a route to the class its `controller:` key names
+    # (`admin/posts` is Admin::PostsController), whatever that class's own
+    # controller_path says. A route whose key resolves to one of
+    # `controllers` is renamed to that class's controller_path, which is how
+    # operations are matched to routes; a key that resolves to no listed
+    # class (a hand-built descriptor, an anonymous class) is left as given.
+    def route_keys_by_class(routes, controllers)
+      return routes if routes.nil?
+
+      paths = controllers.to_h { |controller| [controller, controller_key(controller)] }
+      resolved = Hash.new { |cache, key| cache[key] = paths[routed_controller(key)] || key }
+      routes.map { |route| route.merge(controller: resolved[route[:controller]]) }
     end
 
     # The fixed fields of an OpenAPI 3.1 Path Item that hold an operation.

@@ -1322,6 +1322,23 @@ RSpec.describe Permittable::OpenAPI do
       expect(doc["x-permittable-controllers"]["webhooks"].keys).to eq(["index"])
     end
 
+    # Rails routes by the route's controller key (`admin/posts`), which names
+    # the class; a class may report another controller_path ("posts").
+    it "places a controller that overrides controller_path under the route that dispatches to it" do
+      klass = IntegrationHarness.build_controller do
+        include Permittable
+
+        def self.controller_path = "posts"
+        permit_params(:index) { optional :page, :integer }
+      end
+      stub_const("Admin::PostsController", klass)
+      app = rails_app { namespace(:admin) { resources :posts, only: :index } }
+      doc = described_class.document(controllers: [klass], routes: described_class.rails_routes(app))
+
+      expect(doc["paths"]["/admin/posts"]["get"]["parameters"].map { |p| p["name"] }).to eq(["page"])
+      expect(doc).not_to have_key("x-permittable-controllers")
+    end
+
     # OpenAPI requires operationId to be unique across the document, and
     # generated clients name their methods after it. `resources` routes
     # update as PATCH and PUT, and `admin/users` and `admin_users` fold to
