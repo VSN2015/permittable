@@ -122,7 +122,8 @@ module Permittable
     # as `mode` does.
     def entries(controllers:, routes:, ignore: Permittable.audit_ignore, root: app_root)
       routes = routes.to_a
-      (controllers.flat_map { |controller| controller_entries(controller, routes, ignore: ignore, root: root) } +
+      resolved = route_key_resolver
+      (controllers.flat_map { |c| controller_entries(c, routes, ignore: ignore, root: root, resolved: resolved) } +
         unaudited_entries(routes, ignore))
         .sort_by { |entry| [entry.controller, entry.path, entry.verb.to_s] }
     end
@@ -154,10 +155,11 @@ module Permittable
     # counts as matched (see unmatched_ignores) — the README's own example
     # names ActiveStorage, which the default already covers. The location is
     # looked up once per controller, not once per route.
-    def controller_entries(controller, routes, ignore: Permittable.audit_ignore, root: app_root)
+    def controller_entries(controller, routes, ignore: Permittable.audit_ignore, root: app_root,
+                           resolved: route_key_resolver)
       missing = missing_lookup(controller)
       outside = :outside_root if outside_root?(controller, root)
-      routed_to(controller, routes).map do |route|
+      routed_to(controller, routes, resolved).map do |route|
         key = route[:controller].to_s
         action = route[:action].to_s
         rule = rule_for(controller, action)
@@ -174,14 +176,20 @@ module Permittable
     # controller_path, which a class may override
     # (`def self.controller_path = "posts"`) without changing where the router
     # dispatches. A key naming no controller class (a hand-built descriptor)
-    # falls back to the controller_path.
-    def routed_to(controller, routes)
+    # falls back to the controller_path. `resolved` is a route_key_resolver,
+    # so each distinct key is constantized once per audit, not once per
+    # controller (a miss under the classic autoloader goes to disk).
+    def routed_to(controller, routes, resolved)
       path = OpenAPI.controller_key(controller) || controller.inspect
       routes.select do |route|
         key = route[:controller].to_s
-        resolved = OpenAPI.routed_controller(key)
-        resolved ? resolved.equal?(controller) : key == path
+        (found = resolved[key]) ? found.equal?(controller) : key == path
       end
+    end
+
+    # route key => the controller class it names, or nil; asked once per key.
+    def route_key_resolver
+      Hash.new { |memo, key| memo[key] = OpenAPI.routed_controller(key) }
     end
 
     # Why `rule` is declared on `controller` but may not run for `action`, or
@@ -467,7 +475,8 @@ module Permittable
     # for it, just as a rule redeclared within one class never was.
     def stale(controllers:, routes:)
       routes = routes.to_a
-      reaches = Hash.new { |memo, controller| memo[controller] = reach_lookup(controller, routes) }
+      resolved = route_key_resolver
+      reaches = Hash.new { |memo, controller| memo[controller] = reach_lookup(controller, routes, resolved) }
       carriers(controllers).each_with_object({}) do |(rule, held_by), found|
         declarer = declaring_class(held_by.first, rule)
         holders = held_by | [declarer]
@@ -493,8 +502,8 @@ module Permittable
     # action => whether a request for it reaches `controller`: routed there,
     # and not to an action Rails would 404. Lazy, so the resolver is asked
     # only about actions some contract declares.
-    def reach_lookup(controller, routes)
-      routed = routed_to(controller, routes).to_set { |route| route[:action].to_s }
+    def reach_lookup(controller, routes, resolved = route_key_resolver)
+      routed = routed_to(controller, routes, resolved).to_set { |route| route[:action].to_s }
       missing = missing_lookup(controller)
       Hash.new { |memo, action| memo[action] = routed.include?(action) && !missing[action] }
     end

@@ -95,6 +95,16 @@ RSpec.describe Permittable::Audit do
         expect(described_class.stale(controllers: [posts], routes: routes)).to eq({})
       end
 
+      it "resolves each route key once, however many controllers and routes there are" do
+        stub_const("Admin::OtherController", Class.new(ActionController::Metal))
+        classes = [Admin::PostsController, Admin::OtherController, users]
+        many = routes + [{ controller: "admin/posts", action: "update", verb: "patch", path: "/admin/posts/{id}" },
+                         { controller: "admin/other", action: "index", verb: "get", path: "/admin/other" }]
+        expect(Permittable::OpenAPI).to receive(:routed_controller).with("admin/posts").once.and_call_original
+        expect(Permittable::OpenAPI).to receive(:routed_controller).with("admin/other").once.and_call_original
+        described_class.entries(controllers: classes, routes: many)
+      end
+
       it "does not hand the route to another class that reports the key as its controller_path" do
         stub_const("Admin::OtherController", Class.new(ActionController::Metal) do
           def self.controller_path = "admin/posts"
