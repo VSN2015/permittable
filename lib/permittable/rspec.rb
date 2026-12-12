@@ -730,7 +730,8 @@ module Permittable
       # Equal AND of the same type: `30 == 30.0` and `10 == BigDecimal("10")`
       # (BigDecimal#eql? is ==, too), so a value the contract cast to the
       # wrong type matched. Hashes and Arrays are walked, so a nested one is
-      # held to it as well; everything else is eql?.
+      # held to it as well; a Time, DateTime or TimeWithZone is compared as an
+      # instant; everything else is eql?.
       def same_value?(expected, actual)
         case expected
         when Hash
@@ -741,8 +742,19 @@ module Permittable
             expected.each_index.all? { |i| same_value?(expected[i], actual[i]) }
         when Numeric
           expected.instance_of?(actual.class) && expected == actual
+        when Date, Time, ActiveSupport::TimeWithZone
+          # A DateTime, a Time and a TimeWithZone are one kind (the same
+          # instant, any spelling); a Date, which has no time of day, is not.
+          temporal_kind(expected) == temporal_kind(actual) && expected == actual
         else
           expected.eql?(actual)
+        end
+      end
+
+      def temporal_kind(value)
+        case value
+        when DateTime, Time, ActiveSupport::TimeWithZone then :moment
+        when Date then :day
         end
       end
 

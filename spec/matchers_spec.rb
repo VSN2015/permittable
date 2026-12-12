@@ -653,6 +653,7 @@ RSpec.describe "Permittable RSpec matchers" do
             required :age, :float
             optional :price, :decimal
             optional :born, :date
+            optional :at, :datetime
             optional :tags, :json
           end
         end
@@ -662,6 +663,18 @@ RSpec.describe "Permittable RSpec matchers" do
 
       it "passes for the exact types, nested hashes included" do
         expect(typed).to accept_params(payload).for_action(:create).returning(exact)
+      end
+
+      it "takes a Time, a DateTime or a TimeWithZone for the instant a :datetime field casts" do
+        instant = Time.utc(2026, 1, 2, 3, 4, 5)
+        sent = { user: { age: "1", at: "2026-01-02T03:04:05Z" } }
+        [instant, instant.to_datetime, instant.in_time_zone("Tokyo")].each do |expected|
+          expect(typed).to accept_params(sent).for_action(:create).returning("age" => 1.0, "at" => expected)
+        end
+        message = failure_of do
+          expect(typed).to accept_params(sent).for_action(:create).returning("age" => 1.0, "at" => instant.to_date)
+        end
+        expect(message).to include("accepted them but returned")
       end
 
       it "fails for an Integer where the contract casts a Float or a Decimal, or a Time for a Date" do
