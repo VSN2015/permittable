@@ -1,5 +1,17 @@
 <!-- CHANGELOG.md — format: docs/changelog-format.md -->
 
+## Unreleased
+
+### Fixed
+- **`permittable:audit` lists a controller that overrides `controller_path`.** `Admin::PostsController` with `controller_path "posts"` routed at `/admin/posts` had no row, so an action without a contract passed `[strict]`. Routes now match the class Rails dispatches to, and `audit_ignore` accepts either name unless the path is another controller's route key. (#203)
+- **The OpenAPI export documents such a controller under its own route.** It was left unrouted, and a class whose path names another controller's route no longer claims that route. (#203)
+- **`check_column_types` compares an `attribute :x, :type` override, not the SQL column type.** `attribute :st, :integer` over a string column refused `:integer` and accepted `:string`; a `:date` over `attribute :x, :time` stored `NULL` and is now refused. (#203)
+- **`permittable:generate` drafts the model's attribute type.** `attribute :prefs, :json` over a `text` column was drafted `:string`, which refused every Hash; `serialize` and `store` columns now get a TODO. (#203)
+- **`permittable:generate` reads a String root's `fetch` default and `&.permit`.** `params["user"]&.permit(...)` and `params.fetch("user", {})` now leave the same 400 TODO the Symbol spelling does. (#203)
+- **`accept_params(...).returning` compares value types.** `returning("age" => 30)` passed for a `:float` field that returns `30.0`; Integer, Float, BigDecimal and Date now differ, while Time, DateTime and TimeWithZone at the same instant still match. Write `BigDecimal("9.99")` for a `:decimal` field and `30.0` for a `:float` one. (#203)
+- **The multipart export no longer requires the parts of a nullable hash, and keeps a `:date` field's rules.** `user[address]=""` (null) was refused by the schema though the server took it, and a required `:date` was not required in the schema. (#203)
+- **The query export refuses what a query string cannot send.** A rooted GET contract with only optional fields gets `minProperties: 1`, and a required array gets `minItems: 1`; the server answered both empty forms with 400 or 422. (#203)
+
 ## 0.18.0 (2026-12-05)
 <!-- title: audit catches dynamic and endpoint routes, stricter column guard, and generator reads every params spelling -->
 

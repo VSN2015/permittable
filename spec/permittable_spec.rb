@@ -5379,6 +5379,32 @@ RSpec.describe Permittable do
             .to raise_error(ArgumentError, /'closes_at' is declared :date but the attribute is :time/)
         end
 
+        # `attribute :x, :type` over a column is what casts the value, so it,
+        # not the SQL column type, is what the declared type is compared with.
+        it "compares against an attribute type declared over a column, not the column's own" do
+          retyped = lambda do |column, type|
+            Class.new(TestModel) do
+              self.table_name = "typed_things"
+              attribute column, type
+            end
+          end
+          expect(&declaring(retyped.call(:starts_at, :time)) { optional :starts_at, :date })
+            .to raise_error(ArgumentError, /'starts_at' is declared :date but the attribute is :time \(attribute :starts_at on /)
+          expect(&declaring(retyped.call(:opens_at, :datetime)) { optional :opens_at, :date }).not_to raise_error
+          expect(&declaring(retyped.call(:title, :integer)) { optional :title, :string })
+            .to raise_error(ArgumentError, /'title' is declared :string but the attribute is :integer/)
+          expect(&declaring(retyped.call(:title, :integer)) { optional :title, :integer }).not_to raise_error
+        end
+
+        it "still names the column when an alias points at a column with no attribute override" do
+          aliased = Class.new(TestModel) do
+            self.table_name = "typed_things"
+            alias_attribute :opens, :opens_at
+          end
+          expect(&declaring(aliased) { optional :opens, :date })
+            .to raise_error(ArgumentError, /'opens' is declared :date but the column is :time/)
+        end
+
         it "still accepts :datetime over a time column, which keeps the time of day, and :date over a datetime column" do
           expect(&declaring(typed) { optional :opens_at, :datetime }).not_to raise_error
           expect(&declaring(typed) { optional :starts_at, :date }).not_to raise_error

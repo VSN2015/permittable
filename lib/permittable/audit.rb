@@ -67,9 +67,11 @@ module Permittable
     # :no_callbacks, :skipped or :conditional — see Audit.inert_reason. `route` identifies the route the
     # path came from (nil for a hand-built descriptor, which is then its own
     # route); see `summary`. `ignored` is why the entry is left out of the
-    # counts — a key of IGNORE_REASONS — or nil when it is audited.
+    # counts — a key of IGNORE_REASONS — or nil when it is audited. `controller`
+    # is the route's key; `aliases` the other names an ignore entry may call the
+    # controller by (see ignore_names).
     Entry = Struct.new(:controller, :action, :verb, :path, :rule, :missing_action, :route, :ignored, :inert, :unaudited,
-                       keyword_init: true) do
+                       :aliases, keyword_init: true) do
       def covered?
         !rule.nil?
       end
@@ -122,8 +124,12 @@ module Permittable
     # as `mode` does.
     def entries(controllers:, routes:, ignore: Permittable.audit_ignore, root: app_root)
       routes = routes.to_a
-      (controllers.flat_map { |controller| controller_entries(controller, routes, ignore: ignore, root: root) } +
-        unaudited_entries(routes, ignore))
+      resolved = route_key_resolver
+      taken = taken_keys(controllers, routes)
+      own = controllers.flat_map do |c|
+        controller_entries(c, routes, ignore: ignore, root: root, resolved: resolved, taken: taken)
+      end
+      (own + unaudited_entries(routes, ignore))
         .sort_by { |entry| [entry.controller, entry.path, entry.verb.to_s] }
     end
 
@@ -154,18 +160,42 @@ module Permittable
     # counts as matched (see unmatched_ignores) — the README's own example
     # names ActiveStorage, which the default already covers. The location is
     # looked up once per controller, not once per route.
-    def controller_entries(controller, routes, ignore: Permittable.audit_ignore, root: app_root)
-      key = OpenAPI.controller_key(controller) || controller.inspect
+    def controller_entries(controller, routes, ignore: Permittable.audit_ignore, root: app_root,
+                           resolved: route_key_resolver, taken: [])
       missing = missing_lookup(controller)
       outside = :outside_root if outside_root?(controller, root)
-      routes.select { |route| route[:controller].to_s == key }.map do |route|
+      names = ignore_names(controller, taken)
+      routed_to(controller, routes, resolved).map do |route|
+        key = route[:controller].to_s
         action = route[:action].to_s
         rule = rule_for(controller, action)
         inert = inert_reason(controller, rule, action)
         Entry.new(controller: key, action: action, verb: route[:verb], path: route[:path],
                   rule: (rule unless inert), missing_action: missing[action], route: route[:route],
-                  ignored: configured_ignore(key, action, ignore) || outside, inert: inert)
+                  ignored: configured_ignore([key, *names], action, ignore) || outside, inert: inert, aliases: names)
       end
+    end
+
+    # The routes Rails sends to `controller`: it constantizes the route's
+    # `controller:` key, so a key naming a controller class belongs to that
+    # class by identity, not to whichever class reports the key as its
+    # controller_path, which a class may override
+    # (`def self.controller_path = "posts"`) without changing where the router
+    # dispatches. A key naming no controller class (a hand-built descriptor)
+    # falls back to the controller_path. `resolved` is a route_key_resolver,
+    # so each distinct key is constantized once per audit, not once per
+    # controller (a miss under the classic autoloader goes to disk).
+    def routed_to(controller, routes, resolved)
+      path = OpenAPI.controller_key(controller) || controller.inspect
+      routes.select do |route|
+        key = route[:controller].to_s
+        (found = resolved[key]) ? found.equal?(controller) : key == path
+      end
+    end
+
+    # route key => the controller class it names, or nil; asked once per key.
+    def route_key_resolver
+      Hash.new { |memo, key| memo[key] = OpenAPI.routed_controller(key) }
     end
 
     # Why `rule` is declared on `controller` but may not run for `action`, or
@@ -233,13 +263,48 @@ module Permittable
     # of permittable:generate: :configured (Permittable.audit_ignore names the
     # controller, or "controller#action"), :outside_root, or nil. The
     # generator asks per action; see Generator.targets.
-    def ignore_reason(controller, action = nil, ignore: Permittable.audit_ignore, root: app_root)
-      key = OpenAPI.controller_key(controller) || controller.inspect
-      configured_ignore(key, action, ignore) || (:outside_root if outside_root?(controller, root))
+    # `taken` is the route keys the app already uses (see taken_keys).
+    def ignore_reason(controller, action = nil, ignore: Permittable.audit_ignore, root: app_root, taken: [])
+      configured_ignore(ignore_names(controller, taken), action, ignore) ||
+        (:outside_root if outside_root?(controller, root))
     end
 
-    def configured_ignore(key, action, ignore)
-      :configured if ignore.include?(key) || (action && ignore.include?("#{key}##{action}"))
+    # `keys` are the names a controller goes by: an ignore entry naming any of
+    # them, or "name#action", applies.
+    def configured_ignore(keys, action, ignore)
+      keys = Array(keys)
+      :configured if keys.any? { |key| ignore.include?(key) || (action && ignore.include?("#{key}##{action}")) }
+    end
+
+    # The names an ignore entry may call a controller by: the route key Rails
+    # dispatches on (the audit's row key, `admin/posts` for
+    # Admin::PostsController) and its controller_path, which a class may
+    # override (`def self.controller_path = "posts"`). Both tools accept either,
+    # except a controller_path that is the route key of another controller
+    # (`taken`): that entry names the other one, so it must not also silence
+    # this one.
+    def ignore_names(controller, taken = [])
+      path = OpenAPI.controller_key(controller) || controller.inspect
+      [route_key_for(controller), (path unless taken.include?(path))].compact.uniq
+    end
+
+    # The route keys of the app: those its routes name and those its
+    # controllers answer to.
+    def taken_keys(controllers, routes)
+      routes.to_set { |route| route[:controller].to_s }.merge(controllers.map { |c| route_key_for(c) })
+    end
+
+    # The key a route names `controller` by: its class name, the inverse of the
+    # constantize Rails does, else its controller_path (an anonymous class, or
+    # a stand-in whose name says nothing). A route that reaches the class by
+    # its overridden path while its key does not constantize is the one case
+    # where this differs from that row's key; such a class is stale-named by
+    # its class, which is also where the fix is made.
+    def route_key_for(controller)
+      name = controller.respond_to?(:name) ? controller.name : nil
+      return name.delete_suffix("Controller").underscore if name&.end_with?("Controller")
+
+      OpenAPI.controller_key(controller) || controller.inspect
     end
 
     # The ignore entries no routed action answers to — a controller that is
@@ -250,7 +315,9 @@ module Permittable
     def unmatched_ignores(entries, ignore: Permittable.audit_ignore)
       ignore.reject do |item|
         key, action = item.split("#", 2)
-        entries.any? { |entry| entry.controller == key && (action.nil? || entry.action == action) }
+        entries.any? do |entry|
+          ([entry.controller] + Array(entry.aliases)).include?(key) && (action.nil? || entry.action == action)
+        end
       end
     end
 
@@ -451,14 +518,15 @@ module Permittable
     # for it, just as a rule redeclared within one class never was.
     def stale(controllers:, routes:)
       routes = routes.to_a
-      reaches = Hash.new { |memo, controller| memo[controller] = reach_lookup(controller, routes) }
+      resolved = route_key_resolver
+      reaches = Hash.new { |memo, controller| memo[controller] = reach_lookup(controller, routes, resolved) }
       carriers(controllers).each_with_object({}) do |(rule, held_by), found|
         declarer = declaring_class(held_by.first, rule)
         holders = held_by | [declarer]
         left = rule[:actions].reject { |action| holders.any? { |controller| reaches[controller][action] } }
         next if left.empty?
 
-        key = OpenAPI.controller_key(declarer) || declarer.inspect
+        key = route_key_for(declarer)
         found[key] = (found.fetch(key, []) + left).uniq
       end
     end
@@ -477,9 +545,8 @@ module Permittable
     # action => whether a request for it reaches `controller`: routed there,
     # and not to an action Rails would 404. Lazy, so the resolver is asked
     # only about actions some contract declares.
-    def reach_lookup(controller, routes)
-      key = OpenAPI.controller_key(controller) || controller.inspect
-      routed = routes.select { |route| route[:controller].to_s == key }.to_set { |route| route[:action].to_s }
+    def reach_lookup(controller, routes, resolved = route_key_resolver)
+      routed = routed_to(controller, routes, resolved).to_set { |route| route[:action].to_s }
       missing = missing_lookup(controller)
       Hash.new { |memo, action| memo[action] = routed.include?(action) && !missing[action] }
     end

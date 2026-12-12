@@ -12,6 +12,17 @@ RSpec.describe Permittable::OpenAPI do
     end
   end
 
+  # A real controller class for a contract, which Rails can route to and
+  # name from a route's `controller:` key (stub_const it as that class).
+  def routed_controller_class(path, &declaration)
+    IntegrationHarness.build_controller do
+      include Permittable
+
+      define_singleton_method(:controller_path) { path }
+      class_eval(&declaration)
+    end
+  end
+
   # A real route set drawn from a routes.rb-style block, in the shape
   # rails_routes reads: the overlap bugs lived in what Rails generates.
   def rails_app(&draw)
@@ -649,6 +660,118 @@ RSpec.describe Permittable::OpenAPI do
       end
     end
 
+    context "with containers in a multipart body" do
+      def form_controller(&declaration)
+        IntegrationHarness.build_controller do
+          include Permittable
+
+          def self.controller_path = "forms"
+          class_eval(&declaration)
+          def create = render(json: permitted_params.to_h.slice("address", "on"))
+        end
+      end
+
+      def form_schema_of(controller)
+        doc = described_class.document(
+          controllers: [controller], routes: [{ controller: "forms", action: "create", verb: "POST", path: "/forms" }]
+        )
+        doc["paths"]["/forms"]["post"]["requestBody"]["content"]["multipart/form-data"]["schema"]
+      end
+
+      it "does not flat-require the parts of a nullable container, as the runtime accepts its null" do
+        controller = form_controller do
+          permit_params :create, root: :user do
+            required :avatar, :file
+            required :address, nullable: true do
+              required :city, :string
+              required :geo do
+                required :lat, :string
+              end
+            end
+          end
+        end
+        schema = form_schema_of(controller)
+        expect(schema["required"]).to eq(["user[avatar]"])
+        null_address = [["user[avatar]", "x", "a.png"], ["user[address]", ""]]
+        expect(TinyJsonSchema.valid?(schema, null_address.to_h { |name, value, _| [name, value] })).to be(true)
+        expect(IntegrationHarness.dispatch(controller, :create, method: "POST", multipart: null_address).status).to eq(200)
+        # a hash that is sent still needs its required parts
+        sent = [["user[avatar]", "x", "a.png"], ["user[address][city]", "c"], ["user[address][geo][lat]", "1"]]
+        expect(IntegrationHarness.dispatch(controller, :create, method: "POST", multipart: sent).status).to eq(200)
+      end
+
+      it "still asks for a required nullable container: its null part, or the parts it requires" do
+        controller = form_controller do
+          permit_params :create do
+            required :doc, :file
+            required :a, nullable: true do
+              required(:b) { required :c, :string }
+              optional :e, :string
+              required :n, nullable: true do
+                required :m, :string
+              end
+            end
+          end
+        end
+        schema = form_schema_of(controller)
+        doc = ["doc", "x", "d.txt"]
+        verdicts = {
+          "omitted" => [[doc], 422], "only an optional part" => [[doc, %w[a[e] z]], 422],
+          "null" => [[doc, ["a", ""]], 200], "only a nested null" => [[doc, ["a[n]", ""]], 422],
+          "its required parts and a nested null" => [[doc, ["a[b][c]", "1"], ["a[n]", ""]], 200]
+        }
+        verdicts.each do |label, (parts, status)|
+          body = parts.to_h { |name, value, _| [name, value] }
+          result = IntegrationHarness.dispatch(controller, :create, method: "POST", multipart: parts)
+          expect([label, TinyJsonSchema.valid?(schema, body), result.status]).to eq([label, status == 200, status])
+        end
+      end
+
+      it "carries a date field's clauses over under the flat part names, as the runtime enforces them" do
+        controller = form_controller do
+          permit_params :create, root: :user, unknown: :error do
+            required :doc, :file
+            required :on, :date
+            required :address do
+              required :since, :date
+            end
+          end
+        end
+        schema = form_schema_of(controller)
+        parts = ->(container, name) { (1..3).to_h { |i| ["#{container}[#{name}(#{i}i)]", i == 1 ? "2020" : "1"] } }
+        base = { "user[doc]" => "x" }
+        ok = base.merge(parts.call("user", "on"), parts.call("user[address]", "since"))
+        keys = base.merge("user[on]" => "2020-01-02", "user[address][since]" => "2020-01-02")
+        lone = ok.merge("user[on(4i)]" => "1")
+        verdicts = {
+          "parts" => [ok, 200], "keys" => [keys, 200],
+          "no date" => [base, 422], "no nested date" => [base.merge(parts.call("user", "on")), 422],
+          "key and parts" => [ok.merge("user[on]" => "2020-01-02"), 422], "lone part" => [lone, 422]
+        }
+        verdicts.each do |label, (body, status)|
+          multipart = body.map { |name, value| name == "user[doc]" ? [name, value, "d.txt"] : [name, value] }
+          result = IntegrationHarness.dispatch(controller, :create, method: "POST", multipart: multipart)
+          expect([label, TinyJsonSchema.valid?(schema, body), result.status]).to eq([label, status == 200, status])
+        end
+      end
+
+      it "leaves a date field's clauses off when its container may be absent or is repeated" do
+        controller = form_controller do
+          permit_params :create, root: :user do
+            required :doc, :file
+            optional :address do
+              required :since, :date
+            end
+            array :stays do
+              required :on, :date
+            end
+          end
+        end
+        schema = form_schema_of(controller)
+        expect(schema.keys & %w[anyOf allOf not dependentRequired]).to eq([])
+      end
+    end
+
     # Rails merges the router's path parameters over the body's keys, so a
     # rootless field the route fills from the URL is read from the URL and
     # validated there: `PATCH /widgets/7` with a body of {"name":"x"} is a
@@ -1210,6 +1333,104 @@ RSpec.describe Permittable::OpenAPI do
       expect(doc["x-permittable-controllers"]["webhooks"].keys).to eq(["index"])
     end
 
+    # Rails routes by the route's controller key (`admin/posts`), which names
+    # the class; a class may report another controller_path ("posts").
+    it "places a controller that overrides controller_path under the route that dispatches to it" do
+      klass = IntegrationHarness.build_controller do
+        include Permittable
+
+        def self.controller_path = "posts"
+        permit_params(:index) { optional :page, :integer }
+      end
+      stub_const("Admin::PostsController", klass)
+      app = rails_app { namespace(:admin) { resources :posts, only: :index } }
+      doc = described_class.document(controllers: [klass], routes: described_class.rails_routes(app))
+
+      expect(doc["paths"]["/admin/posts"]["get"]["parameters"].map { |p| p["name"] }).to eq(["page"])
+      expect(doc).not_to have_key("x-permittable-controllers")
+    end
+
+    context "with controllers whose controller_path is another class's route key" do
+      def pathed(path, field)
+        IntegrationHarness.build_controller do
+          include Permittable
+
+          define_singleton_method(:controller_path) { path }
+          permit_params(:index) { optional field, :integer }
+        end
+      end
+
+      def exported(controllers, &draw)
+        described_class.document(controllers: controllers, routes: described_class.rails_routes(rails_app(&draw)))
+      end
+
+      def params_at(doc, path) = doc["paths"][path]["get"]["parameters"].map { |p| p["name"] }
+
+      it "does not claim the route of an unlisted class that its own controller_path names" do
+        admin = pathed("posts", :from_admin)
+        stub_const("Admin::PostsController", admin)
+        stub_const("PostsController", pathed("posts", :from_plain))
+        doc = exported([admin]) do
+          namespace(:admin) { resources :posts, only: :index }
+          resources :posts, only: :index
+        end
+
+        expect(doc["paths"].keys).to eq(["/admin/posts"])
+        expect(params_at(doc, "/admin/posts")).to eq(["from_admin"])
+      end
+
+      it "does not document a route Rails dispatches to an unlisted class with a listed class's contract" do
+        admin = pathed("posts", :from_admin)
+        stub_const("Admin::PostsController", admin)
+        stub_const("PostsController", IntegrationHarness.build_controller { def index; end })
+        doc = exported([admin]) { resources :posts, only: :index }
+
+        expect(doc["paths"]).to eq({})
+        expect(doc["x-permittable-controllers"]["posts"].keys).to eq(["index"])
+      end
+
+      it "does not claim the route of an unlisted class named like its controller_path, whatever the route key" do
+        zap = pathed("foo", :from_zap)
+        stub_const("ZapController", zap)
+        stub_const("FooController", pathed("x", :from_foo))
+        doc = exported([zap]) do
+          get "foo", to: "foo#index"
+          get "zap", to: "zap#index"
+        end
+
+        expect(doc["paths"].keys).to eq(["/zap"])
+      end
+
+      it "gives each of two listed classes sharing a controller_path its own route" do
+        admin = pathed("posts", :from_admin)
+        plain = pathed("posts", :from_plain)
+        stub_const("Admin::PostsController", admin)
+        stub_const("PostsController", plain)
+        [[admin, plain], [plain, admin]].each do |listed|
+          doc = exported(listed) do
+            namespace(:admin) { resources :posts, only: :index }
+            resources :posts, only: :index
+          end
+          expect([params_at(doc, "/admin/posts"), params_at(doc, "/posts")]).to eq([["from_admin"], ["from_plain"]])
+        end
+      end
+
+      it "reports a shadowed route under the key the route was written with" do
+        admin = pathed("posts", :from_admin)
+        stub_const("Admin::PostsController", admin)
+        home = pathed("home", :from_home)
+        stub_const("HomeController", home)
+        doc = exported([admin, home]) do
+          scope("(:locale)") do
+            root to: "home#index"
+            get ":slug", to: "admin/posts#index"
+          end
+        end
+        shadows = doc["paths"].values.flat_map(&:values).filter_map { |operation| operation["x-permittable-shadows"] }
+        expect(shadows.flatten.map { |entry| entry["controller"] }).to eq(["admin/posts"])
+      end
+    end
+
     # OpenAPI requires operationId to be unique across the document, and
     # generated clients name their methods after it. `resources` routes
     # update as PATCH and PUT, and `admin/users` and `admin_users` fold to
@@ -1569,14 +1790,14 @@ RSpec.describe Permittable::OpenAPI do
         described_class.rails_routes(Struct.new(:routes).new(route_set))
       end
 
-      before do
-        stub_const("HomeController", Class.new(ActionController::Metal))
-        stub_const("PagesController", Class.new(ActionController::Metal))
+      let(:home) { routed_controller_class("home") { permit_params(:index) { optional :page, :integer } } }
+      let(:pages) do
+        routed_controller_class("pages") { permit_params(:show, :create) { optional :page, :integer } }
       end
 
-      let(:home) { controller_class(path: "home") { permit_params(:index) { optional :page, :integer } } }
-      let(:pages) do
-        controller_class(path: "pages") { permit_params(:show, :create) { optional :page, :integer } }
+      before do
+        stub_const("HomeController", home)
+        stub_const("PagesController", pages)
       end
 
       # pages is passed first: the route set, not the controller list,
@@ -1733,8 +1954,43 @@ RSpec.describe Permittable::OpenAPI do
       expect(op).not_to have_key("requestBody")
       expect(op["parameters"]).to eq(
         [{ "name" => "filter", "in" => "query", "required" => true, "style" => "deepObject", "explode" => true,
-           "schema" => { "type" => "object", "properties" => { "status" => { "type" => "string" } } } }]
+           "schema" => { "type" => "object", "properties" => { "status" => { "type" => "string" } },
+                         "minProperties" => 1 } }]
       )
+    end
+
+    def query_controller(&declaration)
+      IntegrationHarness.build_controller do
+        include Permittable
+
+        def self.controller_path = "users"
+        class_eval(&declaration)
+        def index = permitted_params && head(:ok)
+      end
+    end
+
+    it "refuses an empty deepObject in the schema, since a query string cannot send one" do
+      rooted = query_controller { permit_params(:index, root: :filter) { optional :status, :string } }
+      schema = operation(rooted)["parameters"].first["schema"]
+      expect(TinyJsonSchema.valid?(schema, {})).to be(false)
+      expect(TinyJsonSchema.valid?(schema, { "status" => "a" })).to be(true)
+      # deepObject serialises {} to nothing: the server sees no `filter`
+      expect(IntegrationHarness.dispatch(rooted, :index, method: "GET", query: "").status).to eq(400)
+    end
+
+    it "refuses an empty required array in the schema, since a query string cannot send one" do
+      listed = query_controller { permit_params(:index) { array :ids, of: :integer, required: true, length: 2..3 } }
+      ids = operation(listed)["parameters"].first
+      expect([ids["name"], ids["schema"]["minItems"]]).to eq(["ids[]", 2])
+      bare = query_controller { permit_params(:index) { array :ids, of: :integer, required: true } }
+      schema = operation(bare)["parameters"].first["schema"]
+      expect(TinyJsonSchema.valid?(schema, [])).to be(false)
+      expect(TinyJsonSchema.valid?(schema, [1])).to be(true)
+      expect(IntegrationHarness.dispatch(bare, :index, method: "GET", query: "").status).to eq(422)
+      none = query_controller { permit_params(:index) { array :ids, of: :integer, required: true, length: 0..0 } }
+      expect(operation(none)["parameters"].first["schema"]).not_to include("minItems" => 1)
+      optional = query_controller { permit_params(:index) { array :ids, of: :integer } }
+      expect(operation(optional)["parameters"].first["schema"]).not_to have_key("minItems")
     end
 
     it "keeps today's body, flagged, when a field cannot be a query parameter" do
@@ -2045,7 +2301,8 @@ RSpec.describe Permittable::OpenAPI do
           expect(descriptors.to_h { |r| [r[:path], r[:shadows]] })
             .to eq("/x" => nil, "/x/{a}" => ["/x/{b}"], "/x/{a}/{b}" => nil)
 
-          klass = controller_class(path: "x") { permit_params(:y) { optional :page, :integer } }
+          klass = routed_controller_class("x") { permit_params(:y) { optional :page, :integer } }
+          stub_const("XController", klass)
           doc = described_class.document(controllers: [klass], routes: descriptors)
           expect(doc["paths"]["/x/{a}"]["get"]["x-permittable-shadows"])
             .to eq([{ "path" => "/x/{b}", "controller" => "x", "action" => "y" }])

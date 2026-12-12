@@ -68,6 +68,83 @@ RSpec.describe Permittable::Audit do
       expect(legacy.mode).to be_nil
     end
 
+    # Rails constantizes the route's controller key ("admin/posts" ->
+    # Admin::PostsController), so an overridden controller_path (shared views)
+    # changes neither where the route goes nor what the audit must report.
+    context "when a controller overrides controller_path" do
+      let(:routes) { [{ controller: "admin/posts", action: "create", verb: "post", path: "/admin/posts" }] }
+
+      before do
+        stub_const("Admin", Module.new)
+        stub_const("Admin::PostsController", Class.new(ActionController::Metal) do
+          def self.controller_path = "posts"
+          def create = head(:created)
+        end)
+      end
+
+      it "lists the routed action under the route's key, and flags the missing contract" do
+        found = described_class.entries(controllers: [Admin::PostsController], routes: routes)
+        expect(found.map { |e| [e.controller, e.action, e.covered?, e.body?] }).to eq([["admin/posts", "create", false, true]])
+        expect(described_class.summary(found)[:uncovered_with_body]).to eq(1)
+      end
+
+      it "does not call a contract on a routed action stale" do
+        posts = Admin::PostsController
+        posts.include(Permittable)
+        posts.permit_params(:create) { required :name, :string }
+        expect(described_class.stale(controllers: [posts], routes: routes)).to eq({})
+      end
+
+      it "takes the route key or the controller_path in an ignore entry, in the audit and in the generator alike" do
+        %w[admin/posts posts admin/posts#create posts#create].each do |entry|
+          found = described_class.entries(controllers: [Admin::PostsController], routes: routes, ignore: [entry], root: nil)
+          expect(found.map(&:ignored)).to eq([:configured]), entry
+          expect(described_class.unmatched_ignores(found, ignore: [entry])).to eq([]), entry
+          expect(described_class.ignore_reason(Admin::PostsController, "create", ignore: [entry], root: nil)).to eq(:configured), entry
+        end
+      end
+
+      # "posts" is another controller's route key here, so the entry names that
+      # one: it must not also silence Admin::PostsController's uncovered row.
+      it "does not let the controller_path silence a row when it is another controller's route key" do
+        stub_const("PostsController", Class.new(ActionController::Metal) { def create = head(:created) })
+        both = routes + [{ controller: "posts", action: "create", verb: "post", path: "/posts" }]
+        classes = [PostsController, Admin::PostsController]
+        found = described_class.entries(controllers: classes, routes: both, ignore: ["posts"], root: nil)
+        expect(found.map { |e| [e.controller, e.ignored] }).to eq([["admin/posts", nil], ["posts", :configured]])
+        expect(described_class.summary(found)[:uncovered_with_body]).to eq(1)
+        expect(described_class.unmatched_ignores(found, ignore: ["posts"])).to eq([])
+        taken = described_class.taken_keys(classes, both)
+        expect(described_class.ignore_reason(Admin::PostsController, "create", ignore: ["posts"], root: nil, taken: taken)).to be_nil
+        expect(Permittable::Generator.targets(classes, ignore: ["posts"], root: nil).keys).to eq([Admin::PostsController])
+      end
+
+      it "names a stale contract by the route key, as the audit rows do" do
+        posts = Admin::PostsController
+        posts.include(Permittable)
+        posts.permit_params(:archive) { required :name, :string }
+        expect(described_class.stale(controllers: [posts], routes: routes)).to eq("admin/posts" => ["archive"])
+      end
+
+      it "resolves each route key once, however many controllers and routes there are" do
+        stub_const("Admin::OtherController", Class.new(ActionController::Metal))
+        classes = [Admin::PostsController, Admin::OtherController, users]
+        many = routes + [{ controller: "admin/posts", action: "update", verb: "patch", path: "/admin/posts/{id}" },
+                         { controller: "admin/other", action: "index", verb: "get", path: "/admin/other" }]
+        expect(Permittable::OpenAPI).to receive(:routed_controller).with("admin/posts").once.and_call_original
+        expect(Permittable::OpenAPI).to receive(:routed_controller).with("admin/other").once.and_call_original
+        described_class.entries(controllers: classes, routes: many)
+      end
+
+      it "does not hand the route to another class that reports the key as its controller_path" do
+        stub_const("Admin::OtherController", Class.new(ActionController::Metal) do
+          def self.controller_path = "admin/posts"
+        end)
+        found = described_class.entries(controllers: [Admin::OtherController], routes: routes)
+        expect(found).to be_empty
+      end
+    end
+
     it "knows which uncovered actions accept a request body" do
       uncovered = entries.reject(&:covered?)
       expect(uncovered.select(&:body?).map { |e| [e.controller, e.action] })
